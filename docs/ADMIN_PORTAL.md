@@ -1,5 +1,7 @@
 # InterCon business administration
 
+The **Pathology** menu manages separate desktop accounts, passwords and per-login session minutes. All desktop users are administrators. See [Pathology access and deployment](PATHOLOGY_ACCESS.md) for offline expiry, revocation, API details and the Windows update.
+
 Open `/admin/login` and sign in using an explicitly provisioned platform administrator account. Ordinary customer owners, admins and agents cannot access `/admin` or `/api/admin/*`. Administrative permissions are checked against the database on each request.
 
 The overview shows customer workspaces, customer team members, active paid customers/users, expiring subscriptions, manual access grants and suspended workspaces. Payment reports use recorded payment amounts in minor currency units and display each currency separately. Captured revenue excludes records currently marked refunded or disputed. Estimated monthly recurring revenue normalizes active subscription prices over their purchased months; manual grants contribute no revenue. Date ranges use India time. The ledger does not record fees, tax or partial refunds.

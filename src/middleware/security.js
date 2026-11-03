@@ -24,7 +24,7 @@ function hashKey(value) {
 
 function requestIdentity(req) {
   // Authentication attempts must share a bucket regardless of supplied credentials.
-  if (/^\/api\/auth(?:\/|$)/.test(req.originalUrl)) return `ip:${ipKeyGenerator(req.ip)}`;
+  if (/^\/api\/(?:auth|v1\/pathology)(?:\/|$)/.test(req.originalUrl)) return `ip:${ipKeyGenerator(req.ip)}`;
   const cookie = String(req.headers.cookie || "")
     .split(";")
     .map((part) => part.trim())
@@ -129,6 +129,11 @@ function securityMiddleware(app) {
     windowMs: 15 * 60 * 1000,
     max: env.authLoginRateLimitMax
   }));
+  app.use("/api/v1/pathology/login", limiter("pathology-login", {
+    windowMs: 15 * 60 * 1000,
+    max: env.authLoginRateLimitMax,
+    skipSuccessfulRequests: true
+  }));
   app.use("/api/auth/signup", limiter("auth-signup", {
     windowMs: 60 * 60 * 1000,
     max: env.authSignupRateLimitMax
@@ -182,3 +187,7 @@ module.exports.accountLimiter = limiter("auth-account", {
   keyGenerator: req => "account:" + hashKey(String(req.body?.email || req.body?.login_id || "").trim().toLowerCase())
 });
 module.exports.passwordLimiter = limiter("auth-password", { windowMs: 60 * 60 * 1000, max: 10 });
+module.exports.pathologyAccountLimiter = limiter("pathology-account", {
+  windowMs: 15 * 60 * 1000, max: 20, skipSuccessfulRequests: true,
+  keyGenerator: req => "account:" + hashKey(typeof req.body?.userId === "string" ? req.body.userId.trim().toLowerCase() : "")
+});

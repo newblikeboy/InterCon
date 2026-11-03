@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <title>InterCon · Business administration</title>
-  <link rel="stylesheet" href="/style/admin-data.css?v=20261010-business1">
+  <link rel="stylesheet" href="/style/admin-data.css?v=20261103-pathology1">
 </head>
 <body class="admin-app">
   <aside class="admin-sidebar">
@@ -21,6 +21,7 @@
       <button type="button" data-records="templates"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 7h8M8 11h8m-8 4h5"/></svg>Templates</button>
       <button type="button" data-records="webhooks"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14m-4-4 4 4-4 4M19 17H5m4 4-4-4 4-4"/></svg>Webhook queue</button>
       <p>Administration</p>
+      <button type="button" data-admin-view="pathology"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6m-5 0v7L5 19a1 1 0 0 0 1 2h12a1 1 0 0 0 1-2l-5-9V3M8 15h8"/></svg>Pathology</button>
       <button type="button" data-records="audit"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5H5v16h14V5h-4M9 3h6v4H9V3Zm0 8h6m-6 4h6"/></svg>Activity &amp; audit</button>
       <button type="button" data-admin-view="health"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>System health</button>
     </nav>
@@ -59,6 +60,14 @@
         <div class="admin-table" tabindex="0" role="region" aria-label="Platform records" data-admin-records></div>
         <div class="admin-table-footer"><span data-admin-record-count></span><button class="button secondary" type="button" data-admin-more hidden>Load more records</button></div>
       </section>
+      <section class="admin-panel" data-admin-pathology-panel hidden>
+        <div class="panel-head"><div><p class="eyebrow">Desktop software access</p><h2>Pathology users</h2></div><button class="button" type="button" data-pathology-create>Create user</button></div>
+        <p class="admin-note">Each successful login starts a new session for the configured number of minutes. The Windows app logs out at that expiry, including while offline. Signing in again requires internet.</p>
+        <form class="admin-record-filters" data-pathology-filters><label class="admin-search">Search<input type="search" name="q" maxlength="120" placeholder="User ID or name"></label><label>Status<select name="status"><option value="">All statuses</option><option value="active">Active</option><option value="disabled">Disabled</option></select></label><button class="button secondary" type="submit">Search</button></form>
+        <p class="admin-status" role="status" aria-live="polite" data-pathology-status></p>
+        <div class="admin-table" tabindex="0" role="region" aria-label="Pathology users" data-pathology-users></div>
+        <div class="admin-table-footer"><span data-pathology-count></span><button class="button secondary" type="button" data-pathology-more hidden>Load more users</button></div>
+      </section>
       <section data-admin-health-panel hidden>
         <section class="admin-panel"><div class="panel-head"><div><p class="eyebrow">Platform status</p><h2>System health</h2></div><span class="admin-note">API process and database queues</span></div><div class="admin-health-grid" data-admin-health></div><p class="admin-note">Queue totals do not confirm that a worker is running. Message and webhook workers must be operated separately.</p></section>
         <section class="admin-panel"><div class="panel-head"><div><p class="eyebrow">Product</p><h2>Current plan catalogue</h2></div></div><div class="admin-health-grid" data-admin-plans></div><p class="admin-note">Existing subscribers keep their recorded price. Manual grants are listed separately from paid plans.</p></section>
@@ -74,6 +83,22 @@
       <p class="admin-status" role="status" data-admin-action-status></p><div class="dialog-actions"><button class="button secondary" type="button" data-close-action>Cancel</button><button class="button" type="submit" data-admin-confirm>Confirm action</button></div>
     </form>
   </dialog>
-  <script src="/js/admin-portal.js?v=20261011-messages1" defer></script>
+  <dialog class="admin-action-dialog" data-pathology-dialog aria-labelledby="pathology-dialog-title">
+    <form data-pathology-form>
+      <div class="dialog-head"><h2 id="pathology-dialog-title">Create pathology user</h2><button class="icon-button" type="button" data-pathology-close aria-label="Close pathology user editor">&times;</button></div>
+      <label>User ID<input name="userId" required minlength="3" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9._@\-]{2,63}" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+      <label>Name / laboratory<input name="name" required maxlength="120" autocomplete="off"></label>
+      <label><span data-pathology-password-label>Password</span><input name="password" type="password" minlength="8" maxlength="72" autocomplete="new-password"><small>At least 8 characters, including letters and numbers. Maximum 72 UTF-8 bytes.</small></label>
+      <label>Session duration (minutes)<input name="durationMinutes" type="number" required min="1" max="525600" step="1" value="60"></label>
+      <label>Status<select name="status"><option value="active">Active</option><option value="disabled">Disabled</option></select></label>
+      <label data-pathology-revoke-label hidden><span><input class="pathology-revoke" name="revokeSessions" type="checkbox"> Sign out existing sessions</span></label>
+      <p class="admin-note" data-pathology-edit-note hidden>Saving changes revokes existing sessions when the app next checks online. Offline sessions keep their original expiry. The new duration applies to the next login.</p>
+      <label>Reason<textarea name="reason" rows="2" required minlength="5" maxlength="1000" placeholder="Why are you creating or changing this account?"></textarea></label>
+      <p class="admin-status" role="status" aria-live="polite" data-pathology-save-status></p>
+      <div class="dialog-actions"><button class="button secondary" type="button" data-pathology-close>Cancel</button><button class="button" type="submit" data-pathology-save>Save user</button></div>
+    </form>
+  </dialog>
+  <script src="/js/admin-portal.js?v=20261103-pathology1" defer></script>
+  <script src="/js/admin-pathology.js?v=20261103-pathology1" defer></script>
 </body>
 </html>

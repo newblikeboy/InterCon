@@ -1,5 +1,7 @@
 # Pathlogy Native automatic report delivery
 
+For the timed administrator login added in Native 3.15.0, see [Pathology software access](PATHOLOGY_ACCESS.md). Software login does not replace WhatsApp API-key authentication.
+
 Local update for Pathlogy 2.4.2, 29 October 2026. This document does not indicate a production deployment. Pathlogy accepts either the HTTPS origin or the full `/api/v1/messages/send-media` URL.
 
 ## Setup API

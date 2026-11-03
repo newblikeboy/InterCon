@@ -21,6 +21,7 @@
     "billing:activate": "node src/scripts/activateTenantPlan.js",
     "worker:billing": "node src/workers/billing.worker.js",
     "check:ui": "node src/scripts/checkUi.js",
+    "check:pathology": "node src/scripts/checkPathologyUi.js",
     "check:report-mapping": "node src/scripts/checkReportMappingUi.js",
     "check:chatbot": "node src/scripts/checkChatbot.js",
     "admin:access": "node src/scripts/setPlatformAdmin.js",

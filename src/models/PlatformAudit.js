@@ -4,7 +4,7 @@ const schema = new mongoose.Schema({
   actorId: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
   actorEmail: { type: String, required: true, maxlength: 160 },
   action: { type: String, required: true, maxlength: 100 },
-  targetType: { type: String, required: true, enum: ["tenant", "user", "message", "webhook"] },
+  targetType: { type: String, required: true, enum: ["tenant", "user", "message", "webhook", "pathology-user"] },
   targetId: { type: mongoose.Schema.Types.ObjectId, required: true },
   tenantId: { type: mongoose.Schema.Types.ObjectId, ref: "Tenant" },
   reason: { type: String, required: true, maxlength: 1000 },

@@ -30,6 +30,7 @@ router.use("/messages", messageRoutes);
 router.use("/media", mediaRoutes);
 router.use("/meta", metaRoutes);
 router.use("/templates", templateRoutes);
+router.use("/v1/pathology", require("./pathology.routes"));
 router.use("/v1", publicApiRoutes);
 router.use("/webhooks", webhookRoutes);
 

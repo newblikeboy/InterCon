@@ -1,0 +1,137 @@
+const { test, before, after, beforeEach } = require("node:test");
+const assert = require("node:assert/strict");
+Object.assign(process.env, { NODE_ENV: "test", REDIS_URL: "", MONGODB_URI: "", CLIENT_ORIGIN: "http://localhost:5000", JWT_SECRET: "pathology-test-secret-only-12345678", DATA_ENCRYPTION_KEY: "pathology-test-data-secret-87654321", AUTH_LOGIN_RATE_LIMIT_MAX: "100", RATE_LIMIT_MAX: "2000" });
+const mongoose = require("mongoose");
+const { MongoMemoryReplSet } = require("mongodb-memory-server");
+const request = require("supertest");
+const bcrypt = require("bcryptjs");
+const jwt = require("jsonwebtoken");
+const crypto = require("crypto");
+const app = require("../src/app");
+const PathologyUser = require("../src/models/PathologyUser");
+const Tenant = require("../src/models/Tenant");
+const User = require("../src/models/User");
+const Audit = require("../src/models/PlatformAudit");
+const { signAuthToken, verifyAuthToken } = require("../src/services/authToken.service");
+let database, adminToken, customerToken;
+const origin = "http://localhost:5000";
+const credentials = { userId: "lab.demo", password: "SyntheticPass123!" };
+const newUser = extra => ({ ...credentials, name: "Synthetic lab", durationMinutes: 15, reason: "Provision lab software", ...extra });
+const adminRequest = (method, path, token = adminToken) => request(app)[method]("/api/admin/pathology/users" + path).set("Authorization", "Bearer " + token).set("Origin", origin);
+const login = (body = credentials) => request(app).post("/api/v1/pathology/login").send(body);
+const session = token => request(app).get("/api/v1/pathology/session").set("Authorization", "Bearer " + token);
+before(async () => {
+  database = await MongoMemoryReplSet.create({ replSet: { count: 1, ip: "127.0.0.1" } });
+  await mongoose.connect(database.getUri());
+  await Promise.all([PathologyUser.init(), Tenant.init(), User.init(), Audit.init()]);
+});
+after(async () => { await mongoose.disconnect(); if (database) await database.stop(); });
+beforeEach(async () => {
+  for (const collection of Object.values(mongoose.connection.collections)) await collection.deleteMany({});
+  const workspace = await Tenant.create({ businessName: "Synthetic shop", businessEmail: "shop@example.test", contactPerson: "Owner", whatsappNumber: "919999999999" });
+  const admin = await User.create({ tenantId: workspace._id, name: "Admin", email: "admin@example.test", passwordHash: "unused", isVerified: true, platformRole: "admin" });
+  const customer = await User.create({ tenantId: workspace._id, name: "Customer", email: "owner@example.test", passwordHash: "unused", isVerified: true });
+  adminToken = signAuthToken(admin); customerToken = signAuthToken(customer);
+});
+test("only platform admins manage pathology accounts, with trusted-origin protection", async () => {
+  await request(app).get("/api/admin/pathology/users").expect(401);
+  await adminRequest("get", "", customerToken).expect(403);
+  await adminRequest("post", "", customerToken).send(newUser()).expect(403);
+  await request(app).post("/api/admin/pathology/users").set("Authorization", "Bearer " + adminToken).send(newUser()).expect(403);
+  await adminRequest("post", "").send(newUser()).expect(201);
+  await adminRequest("get", "", customerToken).expect(403);
+});
+test("create, search and paginate accounts without exposing hashes or audit secrets", async () => {
+  const created = await adminRequest("post", "").send(newUser({ userId: "LAB.Demo" })).expect(201);
+  assert.equal(created.body.user.userId, "lab.demo");
+  const saved = await PathologyUser.findOne({ userId: "lab.demo" }).select("+passwordHash");
+  assert.ok(await bcrypt.compare(credentials.password, saved.passwordHash));
+  await adminRequest("post", "").send(newUser()).expect(409);
+  await adminRequest("post", "").send(newUser({ userId: "lab.second" })).expect(201);
+  const page1 = await adminRequest("get", "?limit=1").expect(200);
+  const page2 = await adminRequest("get", "?limit=1&after=" + page1.body.nextCursor).expect(200);
+  assert.notEqual(page1.body.users[0]._id, page2.body.users[0]._id);
+  assert.equal(page2.body.nextCursor, null);
+  const search = await adminRequest("get", "?q=lab.demo").expect(200);
+  assert.equal(search.body.users.length, 1);
+  await adminRequest("get", "?status=invalid").expect(400);
+  await adminRequest("get", "?after=invalid").expect(400);
+  const serialized = JSON.stringify([created.body, page1.body, await Audit.find().lean()]);
+  assert.ok(!serialized.includes(credentials.password)); assert.ok(!serialized.includes(saved.passwordHash));
+  assert.ok(!JSON.stringify(created.body).includes("sessionVersion"));
+  assert.equal(await Audit.countDocuments({ action: "pathology.create", targetType: "pathology-user" }), 2);
+});
+test("native login requires no API key or browser origin, gets a fixed expiry and isolated token", async () => {
+  await adminRequest("post", "").send(newUser()).expect(201);
+  const result = await login().expect(200), body = result.body, claims = jwt.decode(body.token);
+  assert.equal(body.expiresInSeconds, 900);
+  assert.equal(body.user.role, "admin"); assert.equal(claims.role, "admin");
+  assert.equal(new Date(body.expiresAt) - new Date(body.issuedAt), 900000);
+  assert.equal(claims.exp - claims.iat, 900); assert.equal(claims.aud, "intercon-pathology");
+  assert.equal(body.offlinePolicy, "logout-at-expiry");
+  assert.match(result.headers["cache-control"], /no-store/);
+  assert.equal(result.headers["set-cookie"], undefined);
+  assert.throws(() => verifyAuthToken(body.token));
+  await request(app).get("/api/admin/me").set("Authorization", "Bearer " + body.token).expect(401);
+  await request(app).get("/api/v1/integration/status").set("Authorization", "Bearer " + body.token).expect(401);
+  await session(adminToken).expect(401);
+  await session(body.token.slice(0, -10) + "tampered").expect(401);
+  const check = await session(body.token).expect(200);
+  assert.equal(check.body.expiresAt, body.expiresAt);
+  assert.ok(check.body.remainingSeconds <= 900);
+});
+test("unknown, wrong, malformed and disabled logins share the same denial", async () => {
+  await adminRequest("post", "").send(newUser({ status: "disabled" })).expect(201);
+  for (const body of [credentials, { ...credentials, userId: "unknown" }, { userId: { $ne: null }, password: "wrong" }, { ...credentials, password: "x".repeat(100) }, {}]) {
+    const result = await login(body).expect(401);
+    assert.equal(result.body.message, "Invalid user ID or password");
+  }
+});
+test("expiry is enforced on the server without a heartbeat or token refresh", async () => {
+  await adminRequest("post", "").send(newUser()).expect(201);
+  const { token } = (await login().expect(200)).body;
+  const claims = jwt.decode(token);
+  const key = crypto.createHmac("sha256", process.env.JWT_SECRET).update("intercon-pathology-access-v1").digest();
+  const expired = jwt.sign({ sub: claims.sub, role: "admin", sv: claims.sv, iat: claims.iat - 1000, exp: claims.iat - 1 }, key, { issuer: "intercon-api", audience: "intercon-pathology", algorithm: "HS256" });
+  await session(expired).expect(401);
+  const missingExpiry = jwt.sign({ sub: claims.sub, role: "admin", sv: claims.sv }, key, { issuer: "intercon-api", audience: "intercon-pathology", algorithm: "HS256" });
+  await session(missingExpiry).expect(401);
+});
+test("duration changes, reset, disable/reactivate, explicit revocation and logout invalidate previous tokens", async () => {
+  const id = (await adminRequest("post", "").send(newUser()).expect(201)).body.user._id;
+  let token = (await login().expect(200)).body.token;
+  await adminRequest("patch", "/" + id).send({ durationMinutes: 2, reason: "Adjust lab access duration" }).expect(200);
+  await session(token).expect(401);
+  const shorter = await login().expect(200); assert.equal(shorter.body.expiresInSeconds, 120); token = shorter.body.token;
+  await adminRequest("patch", "/" + id).send({ password: "NewSynthetic123!", reason: "Reset access credentials" }).expect(200);
+  await session(token).expect(401); await login().expect(401);
+  const changed = { ...credentials, password: "NewSynthetic123!" };
+  token = (await login(changed).expect(200)).body.token;
+  await adminRequest("patch", "/" + id).send({ status: "disabled", reason: "Disable software access" }).expect(200);
+  await session(token).expect(401); await login(changed).expect(401);
+  await adminRequest("patch", "/" + id).send({ status: "active", reason: "Restore software access" }).expect(200);
+  await session(token).expect(401);
+  token = (await login(changed).expect(200)).body.token;
+  await adminRequest("patch", "/" + id).send({ revokeSessions: true, reason: "End current lab sessions" }).expect(200);
+  await session(token).expect(401);
+  token = (await login(changed).expect(200)).body.token;
+  await request(app).post("/api/v1/pathology/logout").set("Authorization", "Bearer " + token).expect(200);
+  await session(token).expect(401);
+});
+test("duration and credential validation rejects unsafe inputs without persisting changes", async () => {
+  for (const durationMinutes of [0, -1, 1.5, "30", null, 525601]) await adminRequest("post", "").send(newUser({ durationMinutes })).expect(400);
+  for (const password of ["short1", "NoNumbers", "12345678", "a1" + "é".repeat(36)]) await adminRequest("post", "").send(newUser({ password })).expect(400);
+  await adminRequest("post", "").send(newUser({ reason: "x" })).expect(400);
+  assert.equal(await PathologyUser.countDocuments(), 0); assert.equal(await Audit.countDocuments(), 0);
+  const id = (await adminRequest("post", "").send(newUser()).expect(201)).body.user._id;
+  await adminRequest("patch", "/" + id).send({ userId: "changed", reason: "Do not change identity" }).expect(400);
+  await adminRequest("patch", "/invalid").send({ durationMinutes: 10, reason: "Invalid user identity" }).expect(400);
+  await adminRequest("patch", "/" + new mongoose.Types.ObjectId()).send({ durationMinutes: 10, reason: "Missing user identity" }).expect(404);
+  assert.equal(await Audit.countDocuments(), 1);
+});
+test("audit failure rolls back an account update", async () => {
+  const id = (await adminRequest("post", "").send(newUser()).expect(201)).body.user._id;
+  const service = require("../src/services/pathology.service");
+  await assert.rejects(service.saveUser({ _id: new mongoose.Types.ObjectId() }, id, { durationMinutes: 99, reason: "Synthetic audit failure" }));
+  assert.equal((await PathologyUser.findById(id)).durationMinutes, 15);
+});

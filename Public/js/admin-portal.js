@@ -51,19 +51,26 @@
     form.elements.q.placeholder = state.kind === "users" ? "Search name, email or phone…" : state.kind === "tenants" ? "Search business, email or phone…" : "Search record references…";
   }
   function showView(view, kind = state.kind, segment = "") {
+    ++state.version;
     state.view = view; state.kind = kind; state.cursor = null; state.period = null;
     $("[data-admin-overview]").hidden = view !== "overview";
     $("[data-admin-record-panel]").hidden = view !== "records";
     $("[data-admin-health-panel]").hidden = view !== "health";
+    $("[data-admin-pathology-panel]").hidden = view !== "pathology";
     $("[data-admin-heading]").textContent = view === "overview" ? "Business overview" : view === "health" ? "System health" : segment === "paid" && kind === "tenants" ? "Paid customers" : titles[kind];
     $("[data-admin-title]").textContent = $("[data-admin-heading]").textContent;
     $("[data-admin-description]").textContent = view === "overview" ? "Your customers, revenue and messaging operations in one place." : view === "health" ? "Monitor platform availability, queues and the current plan catalogue." : "Search, export and manage records across all InterCon workspaces.";
+    if (view === "pathology") {
+      $("[data-admin-heading]").textContent = "Pathology";
+      $("[data-admin-description]").textContent = "Manage Windows software users and their session duration.";
+    }
     $(".admin-nav").querySelectorAll("button").forEach(button => {
       const active = view === "records" ? button.dataset.records === kind && (button.dataset.segment || "") === segment : button.dataset.adminView === view;
       if (active) button.setAttribute("aria-current", "page"); else button.removeAttribute("aria-current");
     });
     if (view === "records") { configureFilters(segment); loadRecords(); }
     else { renderDashboard(); status(""); }
+    if (view === "pathology") document.dispatchEvent(new Event("admin:pathology"));
   }
   function actions(row) {
     if (!row._id) return "";
@@ -159,7 +166,7 @@
       const data = await request("/api/admin/overview?" + params);
       if (version !== state.overviewVersion) return;
       state.overview = data; renderDashboard();
-      if (state.view !== "records") status("");
+      if (["overview", "health"].includes(state.view)) status("");
     } catch (error) { if (version === state.overviewVersion) status(error.message, true); }
   }
   const descriptions = {
@@ -239,7 +246,12 @@
   $("[data-admin-filters]").addEventListener("submit", event => { event.preventDefault(); state.cursor = null; loadRecords(); });
   $("[data-admin-clear-filters]").addEventListener("click", () => { $("[data-admin-filters]").reset(); state.cursor = null; state.period = null; loadRecords(); });
   $("[data-admin-more]").addEventListener("click", () => loadRecords(true));
-  $("[data-admin-refresh]").addEventListener("click", async event => { event.currentTarget.disabled = true; await Promise.all([loadOverview(), loadRecords()]); $("[data-admin-refresh]").disabled = false; });
+  $("[data-admin-refresh]").addEventListener("click", async event => {
+    event.currentTarget.disabled = true;
+    if (state.view === "pathology") document.dispatchEvent(new Event("admin:pathology"));
+    await Promise.all([loadOverview(), ...(state.view === "records" ? [loadRecords()] : [])]);
+    $("[data-admin-refresh]").disabled = false;
+  });
   $("[data-admin-dates]").addEventListener("submit", event => { event.preventDefault(); state.period = null; loadOverview(); });
   $("[data-admin-currency]").addEventListener("change", event => { state.currency = event.target.value; renderDashboard(); });
   $("[data-admin-export]").addEventListener("click", async event => {

@@ -1166,9 +1166,12 @@ function parseEmbeddedSignupMessage(event) {
 }
 
 function isCompletedEmbeddedSignupPayload(payload) {
+  if (["CANCEL", "ERROR"].includes(payload?.event)) return false;
   const data = payload?.data || {};
   return Boolean(
     payload?.event === "FINISH" ||
+    payload?.event === "FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING" ||
+    (Array.isArray(data.messaging_account_ids) && data.messaging_account_ids.length) ||
     data.waba_id ||
     data.wabaId ||
     data.whatsapp_business_account_id ||
@@ -1329,14 +1332,15 @@ function getEmbeddedSignupExtras(config, overrides = {}) {
   const extras = {
     ...configuredExtras,
     setup: configuredExtras.setup && typeof configuredExtras.setup === "object" ? configuredExtras.setup : {},
-    sessionInfoVersion: "3"
+    version: "v5"
   };
+  delete extras.sessionInfoVersion;
+  delete extras.featureType;
 
-  // Optional Meta feature flow override (empty = standard Cloud API onboarding).
-  if (overrides.featureType) {
-    extras.featureType = overrides.featureType;
-  } else if (!Object.prototype.hasOwnProperty.call(extras, "featureType")) {
-    extras.featureType = "";
+  // v5 enables Business app onboarding by default. The dedicated Coexistence
+  // button must also work when the configured extras explicitly opt out.
+  if (overrides.onboardingType === "coexistence" && Array.isArray(extras.features)) {
+    extras.features = extras.features.filter(feature => feature?.name !== "whatsapp_business_app_onboarding");
   }
 
   return extras;
@@ -3822,7 +3826,7 @@ document.addEventListener("click", async (event) => {
   }
 });
 
-function runEmbeddedSignup({ button, featureType, onboardingType, setMessage }) {
+function runEmbeddedSignup({ button, onboardingType, setMessage }) {
   if (button.disabled) return;
 
   // Safari (and iOS) only allow a popup that is opened synchronously inside the
@@ -3856,7 +3860,7 @@ function runEmbeddedSignup({ button, featureType, onboardingType, setMessage }) 
   // synchronously (e.g. non-HTTPS), so guard before chaining.
   let loginPromise;
   try {
-    loginPromise = launchEmbeddedSignup(FB, config, featureType ? { featureType } : {});
+    loginPromise = launchEmbeddedSignup(FB, config, { onboardingType });
   } catch (error) {
     setMessage(error.message, true);
     button.disabled = false;
@@ -3887,7 +3891,7 @@ function runEmbeddedSignup({ button, featureType, onboardingType, setMessage }) 
 
       renderOnboardingStatus(result.tenant);
       if (result.tenant?.onboardingStatus === "meta_connected" && result.tenant?.meta?.phoneNumberId) {
-        if (onboardingType === "coexistence") {
+        if (result.tenant?.meta?.onboardingType === "coexistence") {
           setMessage("Number connected in coexistence mode. The customer keeps using the WhatsApp Business app while you message from InterCon.");
         } else if (result.meta?.phoneRegistration?.success) {
           setMessage("WhatsApp account connected and phone registered for Cloud API.");
@@ -3916,7 +3920,6 @@ connectWhatsAppButtons.forEach((button) => {
 coexistenceButtons.forEach((button) => {
   button.addEventListener("click", () => runEmbeddedSignup({
     button,
-    featureType: "whatsapp_business_app_onboarding",
     onboardingType: "coexistence",
     setMessage: setCoexMessage
   }));

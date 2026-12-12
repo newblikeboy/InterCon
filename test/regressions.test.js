@@ -653,6 +653,90 @@ test("Meta onboarding rejects an unrelated phone and failed event subscription b
   assert.equal((await Tenant.findById(tenant._id)).meta.wabaId, "987654");
 });
 
+function overrideMetaEnv(t, values) {
+  const env = require("../src/config/env");
+  const previous = Object.fromEntries(Object.keys(values).map(key => [key, env[key]]));
+  Object.assign(env, values);
+  t.after(() => Object.assign(env, previous));
+}
+
+test("Meta signup configurations launch v5 and preserve prefill and feature opt-outs", t => {
+  const meta = require("../src/services/meta.service");
+  const extras = { version: "v3", sessionInfoVersion: "3", featureType: "whatsapp_business_app_onboarding",
+    setup: { business: { name: "Test Shop" } }, features: [{ name: "whatsapp_business_app_onboarding", enabled: false }] };
+  overrideMetaEnv(t, { embeddedSignupUrl: "https://business.facebook.com/messaging/whatsapp/onboard/?config_id=123&extras=" + encodeURIComponent(JSON.stringify(extras)), facebookLoginConfigId: "" });
+  const config = meta.getFacebookSdkConfig();
+  assert.equal(config.loginConfigId, "123");
+  assert.deepEqual(config.loginExtras, { version: "v5", setup: extras.setup, features: extras.features });
+  assert.deepEqual(JSON.parse(new URL(meta.getEmbeddedSignupUrl()).searchParams.get("extras")), config.loginExtras);
+});
+
+for (const scenario of [
+  { name: "v5 Cloud API", data: { messaging_account_ids: ["444"], is_on_biz_app: false }, event: "FINISH", requested: "coexistence", expected: "cloud_api" },
+  { name: "v5 default Coexistence", data: { messaging_account_ids: ["444"], is_on_biz_app: true }, event: "FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING", requested: "cloud_api", expected: "coexistence" },
+  { name: "v5 Coexistence flag", data: { messaging_account_ids: ["444"], is_on_biz_app: true }, event: "FINISH", expected: "coexistence" },
+  { name: "legacy Coexistence event", data: { waba_id: "444" }, event: "FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING", expected: "coexistence" },
+  { name: "legacy Cloud API", data: { waba_id: "444" }, event: "FINISH", expected: "cloud_api" },
+  { name: "v5 multiple accounts", data: { messaging_account_ids: ["333", "444"], primary_waac_ids: ["999"], is_on_biz_app: true }, event: "FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING", expected: "coexistence", paginate: true }
+]) {
+  test(`Meta onboarding handles ${scenario.name} with verified ownership and correct registration`, async t => {
+    const tenant = await workspace(), userId = new mongoose.Types.ObjectId();
+    const meta = require("../src/services/meta.service");
+    overrideMetaEnv(t, { facebookRegistrationPin: "123456" });
+    const calls = [];
+    t.mock.method(global, "fetch", async (url, options) => {
+      calls.push({ url, options });
+      if (url.includes("oauth/access_token")) return response({ access_token: "exchanged-test-token" });
+      if (url.includes("/333/phone_numbers")) return response({ data: [{ id: "666" }] });
+      if (url.includes("/444/phone_numbers")) {
+        if (scenario.paginate && !url.includes("after=")) return response({ data: [], paging: { next: "next-page", cursors: { after: "page2" } } });
+        return response({ data: [{ id: "555" }] });
+      }
+      if (url.includes("/444/subscribed_apps") || url.endsWith("/555/register")) return response({ success: true });
+      if (url.includes("/555?fields=")) return response({ id: "555", status: "CONNECTED" });
+      throw new Error("Unexpected provider request: " + new URL(url).pathname);
+    });
+    const session = await meta.createOnboardingSession(tenant._id, userId);
+    const result = await meta.completeEmbeddedSignup(tenant._id, userId, {
+      state: session.state, code: "test-code", onboardingType: scenario.requested,
+      sessionInfo: JSON.stringify({ type: "WA_EMBEDDED_SIGNUP", event: scenario.event,
+        data: { ...scenario.data, phone_number_id: "555", business_id: "777" } })
+    });
+    assert.equal(result.tenant.meta.wabaId, "444");
+    assert.equal(result.tenant.meta.phoneNumberId, "555");
+    assert.equal(result.tenant.meta.businessId, "777");
+    assert.equal(result.tenant.meta.onboardingType, scenario.expected);
+    assert.equal(result.meta.discoveredFromToken, false);
+    assert.equal((await Tenant.findById(tenant._id)).meta.onboardingType, scenario.expected);
+    assert.equal(calls.filter(call => call.url.endsWith("/555/register")).length, scenario.expected === "cloud_api" ? 1 : 0);
+    assert.ok(calls.some(call => call.url.includes("/444/subscribed_apps")));
+    if (scenario.expected === "coexistence") assert.equal(result.meta.phoneRegistration, null);
+    else assert.equal(result.meta.phoneRegistration.success, true);
+  });
+}
+
+test("v5 signup rejects malformed messaging IDs and phones outside the shared accounts", async t => {
+  const tenant = await workspace(), userId = new mongoose.Types.ObjectId();
+  const meta = require("../src/services/meta.service");
+  const provider = t.mock.method(global, "fetch", async url => {
+    if (url.includes("oauth/access_token")) return response({ access_token: "exchanged-test-token" });
+    if (url.includes("/444/phone_numbers")) return response({ data: [{ id: "666" }] });
+    throw new Error("Must not bind or register unrelated assets");
+  });
+  for (const ids of ["444", [444], ["../444"], [null]]) {
+    const session = await meta.createOnboardingSession(tenant._id, userId);
+    await assert.rejects(meta.completeEmbeddedSignup(tenant._id, userId, {
+      state: session.state, code: "test-code", sessionInfo: { data: { messaging_account_ids: ids, phone_number_id: "555" } }
+    }), /invalid messaging account IDs/);
+  }
+  assert.equal(provider.mock.callCount(), 0);
+  const session = await meta.createOnboardingSession(tenant._id, userId);
+  await assert.rejects(meta.completeEmbeddedSignup(tenant._id, userId, {
+    state: session.state, code: "test-code", sessionInfo: { data: { messaging_account_ids: ["444"], phone_number_id: "555", is_on_biz_app: true } }
+  }), /does not belong/);
+  assert.equal((await Tenant.findById(tenant._id)).meta.wabaId, "987654");
+});
+
 test("bulk insertion failure rolls back the entire batch ledger", async t => {
   const tenant = await workspace();
   await Template.create({ tenantId: tenant._id, name: "order_update", category: "utility", language: "en", status: "approved", body: "Ready", parameterCount: 0 });

@@ -64,12 +64,24 @@ async function assertMetaAssetsAvailable(tenantId, wabaId, phoneNumberId) {
   }
 }
 
+function getV5SignupExtras(extras) {
+  const result = extras && typeof extras === "object" && !Array.isArray(extras) ? { ...extras } : {};
+  result.version = "v5";
+  delete result.sessionInfoVersion;
+  delete result.featureType;
+  return result;
+}
+
 function getEmbeddedSignupUrl() {
   if (!env.embeddedSignupUrl) {
     throw new HttpError(500, "EMBED_SIGN_UP is not configured");
   }
 
-  return env.embeddedSignupUrl;
+  const url = new URL(env.embeddedSignupUrl);
+  let extras;
+  try { extras = JSON.parse(url.searchParams.get("extras")); } catch { extras = null; }
+  url.searchParams.set("extras", JSON.stringify(getV5SignupExtras(extras)));
+  return url.toString();
 }
 
 function getFacebookSdkConfig() {
@@ -97,7 +109,7 @@ function getFacebookSdkConfig() {
     version: env.facebookSdkVersion,
     redirectUri: env.facebookOAuthRedirectUri || (env.clientOrigin ? `${env.clientOrigin.replace(/\/$/, "")}/api/meta/oauth/callback` : ""),
     loginConfigId: env.facebookLoginConfigId || embeddedSignupConfigId,
-    loginExtras: embeddedSignupExtras
+    loginExtras: getV5SignupExtras(embeddedSignupExtras)
   };
 }
 
@@ -216,12 +228,20 @@ function parseSessionInfo(sessionInfo) {
     }
   }
 
+  if (!parsed || typeof parsed !== "object") return {};
   const data = parsed.data || parsed;
+  const messagingAccountIds = data.messaging_account_ids ?? parsed.messaging_account_ids;
+  if (messagingAccountIds !== undefined && (!Array.isArray(messagingAccountIds)
+    || messagingAccountIds.some(id => typeof id !== "string" || !/^\d+$/.test(id)))) {
+    throw new HttpError(400, "Meta signup returned invalid messaging account IDs");
+  }
 
   return {
     event: parsed.event || data.event || findFirstValue(parsed, ["event"]),
     sessionId: data.session_id || data.sessionId || parsed.session_id || parsed.sessionId || findFirstValue(parsed, ["session_id", "sessionId"]),
     businessId: data.business_id || data.businessId || data.business?.id || parsed.business_id || parsed.businessId || findFirstValue(parsed, ["business_id", "businessId"]),
+    messagingAccountIds: messagingAccountIds || [],
+    isOnBizApp: typeof data.is_on_biz_app === "boolean" ? data.is_on_biz_app : undefined,
     wabaId: data.waba_id || data.wabaId || data.whatsapp_business_account_id || data.whatsappBusinessAccountId || data.waba?.id || parsed.waba_id || parsed.wabaId || findFirstValue(parsed, ["waba_id", "wabaId", "whatsapp_business_account_id", "whatsappBusinessAccountId"]),
     phoneNumberId: data.phone_number_id || data.phoneNumberId || data.phone?.id || parsed.phone_number_id || parsed.phoneNumberId || findFirstValue(parsed, ["phone_number_id", "phoneNumberId"]),
     errorMessage: data.error_message || data.errorMessage || parsed.error_message || parsed.errorMessage || findFirstValue(parsed, ["error_message", "errorMessage"])
@@ -941,12 +961,19 @@ async function completeEmbeddedSignup(tenantId, userId, body) {
   await consumeOnboardingSession(tenantId, userId, body.state);
   const sessionInfo = parseSessionInfo(body.sessionInfo || body.session_info);
   let wabaId = body.wabaId || body.waba_id || sessionInfo.wabaId;
+  // v5 calls existing WABA IDs messaging account IDs. WAAC IDs are a separate asset.
+  const messagingAccountIds = sessionInfo.messagingAccountIds || [];
+  if (!wabaId && messagingAccountIds.length === 1) wabaId = messagingAccountIds[0];
   let phoneNumberId = body.phoneNumberId || body.phone_number_id || sessionInfo.phoneNumberId;
   let businessId = body.businessId || body.business_id || sessionInfo.businessId;
   const signupSessionId = body.sessionId || body.session_id || sessionInfo.sessionId;
   const lastSignupEvent = body.event || sessionInfo.event || "FINISH";
   const lastSignupError = body.errorMessage || body.error_message || sessionInfo.errorMessage || "";
-  const onboardingType = body.onboardingType === "coexistence" ? "coexistence" : "cloud_api";
+  let onboardingType = body.onboardingType === "coexistence" ? "coexistence" : "cloud_api";
+  if (typeof sessionInfo.isOnBizApp === "boolean") {
+    onboardingType = sessionInfo.isOnBizApp ? "coexistence" : "cloud_api";
+  }
+  if (sessionInfo.event === "FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING") onboardingType = "coexistence";
 
   if (!body.code) {
     await recordSignupFailure(tenantId, "Embedded Signup authorization code was not received from Meta", lastSignupEvent);
@@ -966,10 +993,10 @@ async function completeEmbeddedSignup(tenantId, userId, body) {
   }
 
   let discoveredAssets = null;
-  if (!wabaId || !phoneNumberId) {
+  if ((!wabaId && !messagingAccountIds.length) || !phoneNumberId) {
     try {
       discoveredAssets = await discoverSignupAssets(tokenData.access_token);
-      wabaId = wabaId || discoveredAssets.wabaId;
+      if (!messagingAccountIds.length) wabaId = wabaId || discoveredAssets.wabaId;
       phoneNumberId = phoneNumberId || discoveredAssets.phoneNumberId;
     } catch (error) {
       discoveredAssets = {
@@ -978,31 +1005,34 @@ async function completeEmbeddedSignup(tenantId, userId, body) {
     }
   }
 
-  if (!wabaId) {
-    await recordSignupFailure(tenantId, "Embedded Signup finished in Meta, but no WABA ID was received by InterCon. Make sure FB.login extras include sessionInfoVersion 3 and the Login for Business configuration grants WhatsApp permissions.", lastSignupEvent);
+  const candidateAccountIds = wabaId ? [String(wabaId)] : messagingAccountIds;
+  if (!candidateAccountIds.length) {
+    await recordSignupFailure(tenantId, "Embedded Signup finished in Meta, but no messaging account ID was received by InterCon. Check the v5 messaging_account_ids callback and the WhatsApp products and permissions in the Login for Business configuration.", lastSignupEvent);
     throw new HttpError(400, "Embedded Signup did not return a WABA ID");
   }
 
-  await assertMetaAssetsAvailable(tenantId, wabaId, phoneNumberId);
-
-  if (!/^\d+$/.test(String(wabaId)) || !/^\d+$/.test(String(phoneNumberId || ""))) {
+  if (candidateAccountIds.some(id => !/^\d+$/.test(id)) || !/^\d+$/.test(String(phoneNumberId || ""))) {
     throw new HttpError(400, "A valid WhatsApp account and phone number are required");
   }
   // Read the phone collection with the exchanged token, never trust browser IDs.
-  let after = "";
   let phoneVerified = false;
-  const seenCursors = new Set();
-  do {
-    const params = new URLSearchParams({ fields: "id", limit: "100" });
-    if (after) params.set("after", after);
-    const phones = await fetchMetaJson(`${wabaId}/phone_numbers?${params}`, tokenData.access_token);
-    phoneVerified = (phones.data || []).some((phone) => String(phone.id) === String(phoneNumberId));
+  for (const accountId of candidateAccountIds) {
+    let after = "";
+    const seenCursors = new Set();
+    do {
+      const params = new URLSearchParams({ fields: "id", limit: "100" });
+      if (after) params.set("after", after);
+      const phones = await fetchMetaJson(`${accountId}/phone_numbers?${params}`, tokenData.access_token);
+      phoneVerified = (phones.data || []).some((phone) => String(phone.id) === String(phoneNumberId));
+      if (phoneVerified) { wabaId = accountId; break; }
+      after = phones.paging?.next ? phones.paging?.cursors?.after : "";
+      if (after && seenCursors.has(after)) throw new HttpError(502, "Unable to verify WhatsApp phone ownership");
+      if (after) seenCursors.add(after);
+    } while (after);
     if (phoneVerified) break;
-    after = phones.paging?.next ? phones.paging?.cursors?.after : "";
-    if (after && seenCursors.has(after)) throw new HttpError(502, "Unable to verify WhatsApp phone ownership");
-    if (after) seenCursors.add(after);
-  } while (after);
+  }
   if (!phoneVerified) throw new HttpError(403, "This phone does not belong to an accessible WhatsApp Business Account");
+  await assertMetaAssetsAvailable(tenantId, wabaId, phoneNumberId);
   const subscribed = await subscribeAppToWaba(wabaId, tokenData.access_token);
   if (subscribed?.success !== true) throw new HttpError(502, "WhatsApp event subscription could not be completed");
 

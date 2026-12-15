@@ -1,4 +1,5 @@
 const env = require("../config/env");
+const { logRateLimit } = require("../services/rateLimitLog.service");
 
 const SECRET_KEY_PATTERN = /token|secret|password|authorization|cookie|signature|credential|key/i;
 
@@ -38,6 +39,11 @@ function errorHandler(error, req, res, next) {
 
   if (statusCode >= 500) {
     console.error("Request failed", { requestId: req.id, name: error.name, code: error.code });
+  }
+  if (statusCode === 429) {
+    const limiter = error.rateLimit?.limiter || "application";
+    res.set("X-InterCon-Rate-Bucket", limiter);
+    logRateLimit(req, limiter, error.rateLimit);
   }
   res.status(statusCode).json(response);
 }

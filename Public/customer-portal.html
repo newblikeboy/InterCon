@@ -79,6 +79,11 @@
         </div>
       </header>
 
+      <div data-portal-request-notice hidden>
+        <p role="status" data-portal-request-status></p>
+        <button class="btn btn-outline btn-small" type="button" data-portal-request-retry hidden>Refresh view</button>
+      </div>
+
       <!-- ============ HOME : Services ============ -->
       <div class="portal-view console-home" id="home" data-portal-view>
         <section class="console-group">
@@ -1592,8 +1597,9 @@ file: (PDF, JPG/PNG or MP4/3GP)</code></pre>
   </div>
 
   <script src="vendor/xlsx.full.min.js?v=20260906"></script>
-  <script src="js/customer-portal.js?v=20261212-signup-v5"></script>
-  <script src="js/recipient-delivery.js?v=20261029-meta-media4"></script>
+  <script src="js/portal-api.js?v=20261216"></script>
+  <script src="js/customer-portal.js?v=20261216"></script>
+  <script src="js/recipient-delivery.js?v=20261216"></script>
   <script src="/js/dialog-accessibility.js?v=20260906" defer></script>
 </body>
 </html>

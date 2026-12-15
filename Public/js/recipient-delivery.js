@@ -129,9 +129,9 @@
       if (!await showConfirmModal({ title: `Send file to ${body.get("to")}?`, message: `${asset?.title || file.name} · ${template.name}`, confirmText: "Send file" })) return;
       sessionStorage.setItem(storageKey, JSON.stringify(pending));
       feedback(asset ? "Queueing file..." : "Uploading file...");
-      const response = await fetch("/api/messages/send-media", { method: "POST", credentials: "same-origin", headers: { "Idempotency-Key": pending.key }, body });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.message || "Delivery could not be queued. Retry with the same file and details.");
+      const data = await requestJson("/api/messages/send-media", {
+        method: "POST", headers: { "Idempotency-Key": pending.key }, body, timeoutMs: 120000
+      });
       sessionStorage.removeItem(storageKey);
       await loadMediaLibrary(true);
       feedback(`${data.idempotent ? "Already queued" : "Queued"}. Message ID: ${data.messageId}`);

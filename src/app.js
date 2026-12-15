@@ -24,6 +24,7 @@ app.use((req, res, next) => {
 });
 app.use(metrics.middleware);
 app.use("/api", (req, res, next) => { res.set("Cache-Control", "no-store, private"); next(); });
+app.use(cookieParser());
 securityMiddleware(app);
 
 app.use(compression());
@@ -36,13 +37,13 @@ app.use(express.json({
   }
 }));
 app.use(express.urlencoded({ extended: false, limit: "256kb" }));
-app.use(cookieParser());
 
 if (env.nodeEnv !== "test") {
   app.use(pinoHttp({
     level: env.nodeEnv === "production" ? "info" : "debug",
     redact: { paths: ["res.headers['set-cookie']"], censor: "[redacted]" },
     genReqId: (req) => req.id,
+    customLogLevel: (_req, res) => res.statusCode === 429 ? "silent" : "info",
     autoLogging: {
       ignore: (req) => /^\/api\/health(?:\/|$)/.test(req.url.split("?")[0])
     },

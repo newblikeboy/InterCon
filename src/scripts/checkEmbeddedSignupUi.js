@@ -74,7 +74,7 @@ async function run() {
       window.signupMessages = [];
       window.signupButton = document.createElement("button");
       signupButton.textContent = "Connect";
-      metaOnboardingSession = { state: "test-state-" + index };
+      metaOnboardingSession = { state: "test-state-" + index, expiresAt: new Date(Date.now() + 600000).toISOString() };
       facebookSdk = {
         config: { loginConfigId: "test-config", loginExtras: { version: "v3", sessionInfoVersion: "3" } },
         FB: { login(callback, options) {

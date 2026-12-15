@@ -195,6 +195,8 @@ let facebookSdkPromise;
 // opened directly inside a click gesture (required by Safari's popup blocker).
 let facebookSdk = null;
 let metaOnboardingSession = null;
+let metaOnboardingSessionPromise = null;
+let metaSignupInProgress = false;
 let razorpayCheckoutPromise;
 let embeddedSignupSessionInfo = null;
 let embeddedSignupSessionResolvers = [];
@@ -349,6 +351,14 @@ function updateConsoleTitle(viewId) {
 
 function showPortalView(viewId, shouldPersist = true) {
   const nextViewId = viewExists(viewId) ? viewId : defaultPortalView;
+  const changed = currentPortalView !== nextViewId;
+  if (changed && currentPortalView === "template-library") {
+    if (libSearchDebounce) templateLibraryState.loaded = false;
+    clearTimeout(libSearchDebounce);
+    libSearchDebounce = null;
+    templateLibraryRequest?.abort();
+  }
+  currentPortalView = nextViewId;
 
   portalViews.forEach((view) => {
     view.hidden = view.id !== nextViewId;
@@ -359,7 +369,7 @@ function showPortalView(viewId, shouldPersist = true) {
   closePortalMenu();
   window.scrollTo({ top: 0, behavior: "auto" });
 
-  if (typeof onPortalViewShown === "function") {
+  if (changed && setupState.user) {
     onPortalViewShown(nextViewId);
   }
 
@@ -841,6 +851,8 @@ function renderSetupProgress() {
 }
 
 function renderOverviewStats() {
+  if (!statContacts && !statContactsDetail && !statTemplates && !statTemplatesDetail
+    && !statPendingTemplates && !statPendingTemplatesDetail && !statMessages && !statMessagesDetail) return;
   const optedInContacts = setupState.contacts.filter((contact) => contact.status === "active" && contact.optIn?.status);
   const approvedTemplates = setupState.templates.filter((template) => template.status === "approved");
   const pendingTemplates = setupState.templates.filter((template) => ["draft", "in_review"].includes(template.status));
@@ -953,14 +965,19 @@ function renderBilling() {
   renderSetupProgress();
 }
 
-async function loadBilling({ summary = false } = {}) {
-  const data = await requestJson(summary ? "/api/billing?summary=1" : "/api/billing");
+let billingLoad = 0;
+let hasDetailedBilling = false;
+async function loadBilling({ summary = false, fresh = true } = {}) {
+  const load = ++billingLoad;
+  const data = await requestJson(summary ? "/api/billing?summary=1" : "/api/billing", { fresh });
+  if (Array.isArray(data.payments)) renderPaymentHistory(data.payments);
+  if (load !== billingLoad) return;
   setupState.billing = {
     ...(data.billing || {}),
     active: isInterconPlanActive(data.billing || {})
   };
   setupState.plans = data.plans || [];
-  if (Array.isArray(data.payments)) renderPaymentHistory(data.payments);
+  hasDetailedBilling = true;
   renderBilling();
 }
 
@@ -1030,6 +1047,7 @@ async function startRazorpayPayment(planId) {
     ...(orderData.billing || {}),
     active: isInterconPlanActive(orderData.billing || {})
   };
+  hasDetailedBilling = true;
   renderBilling();
 
   if (!orderData.checkout) {
@@ -1063,7 +1081,13 @@ async function startRazorpayPayment(planId) {
             ...(verified.billing || {}),
             active: isInterconPlanActive(verified.billing || {})
           };
+          hasDetailedBilling = true;
           renderBilling();
+          if (currentPortalView === "billing" || currentPortalView === "payments") {
+            void requestJson("/api/billing", { fresh: true }).then(data => {
+              if (Array.isArray(data.payments)) renderPaymentHistory(data.payments);
+            }).catch(() => {});
+          }
           if (billingMessage) {
             billingMessage.textContent = verified.message || "Payment verified. Your InterCon plan is active.";
           }
@@ -1103,35 +1127,68 @@ async function requirePlatformAccessBeforeAction(messageSetter) {
   return false;
 }
 
-async function requestJson(url, options = {}) {
-  const isFormData = options.body instanceof FormData;
-  const headers = {
-    ...(isFormData ? {} : { "Content-Type": "application/json" }),
-    ...(options.headers || {})
-  };
-  const response = await fetch(url, {
-    credentials: "include",
-    ...options,
-    headers
-  });
-  const data = await response.json().catch(() => ({}));
+let currentPortalView;
+let portalLogoutPending = false;
+let requestNoticeTimer;
+let requestNoticeUntil = 0;
+let portalStartTimer;
+const requestStatus = document.querySelector("[data-portal-request-status]");
+const requestNotice = document.querySelector("[data-portal-request-notice]");
+const requestRetry = document.querySelector("[data-portal-request-retry]");
+requestRetry.addEventListener("click", () => {
+  requestNotice.hidden = true;
+  if (!setupState.user) void startPortal();
+  else if (currentPortalView === "reports" && reportState.searched) void loadReports();
+  else if (currentPortalView === "template-library") void loadTemplateLibrary();
+  else onPortalViewShown(currentPortalView);
+});
+const portalApi = createPortalApi({
+  openChannel(identity) {
+    try {
+      return "BroadcastChannel" in window ? new BroadcastChannel("intercon-cache:" + identity) : null;
+    } catch {
+      return null;
+    }
+  },
+  onLimited(error) {
+    if (error.retryAt <= requestNoticeUntil) return;
+    requestNoticeUntil = error.retryAt;
+    requestStatus.textContent = error.message;
+    requestNotice.hidden = false;
+    requestRetry.hidden = true;
+    clearTimeout(requestNoticeTimer);
+    requestNoticeTimer = setTimeout(() => {
+      requestNotice.hidden = !setupState.user;
+      requestStatus.textContent = "You can refresh this view or retry your action now.";
+      requestRetry.hidden = !setupState.user;
+      requestNoticeUntil = 0;
+    }, Math.min(2147483647, error.retryAt - Date.now()));
+  }
+});
 
-  if (!response.ok) {
-    const error = new Error(data.message || "Request failed");
-    if (data.details?.code === "INTERCON_PLAN_REQUIRED" && data.details.trial) {
-      setupState.billing.trial = data.details.trial;
+async function requestJson(url, options = {}) {
+  if (!setupState.user && url !== "/api/auth/me" && url !== "/api/auth/logout") {
+    throw new Error("Wait for your workspace to finish loading.");
+  }
+  try {
+    return await portalApi.request(url, options);
+  } catch (error) {
+    if (error.sessionInvalid && setupState.user) leavePortalSession(false);
+    if (error.details?.code === "INTERCON_PLAN_REQUIRED" && error.details.trial) {
+      portalApi.invalidate("billing");
+      setupState.billing.trial = error.details.trial;
       setupState.billing.platformAccess = false;
       renderBilling();
     }
-    error.details = data.details || data.error || null;
     throw error;
   }
-
-  return data;
 }
 
 async function loadAuthenticatedProfile() {
   const data = await requestJson("/api/auth/me");
+  const user = data.user;
+  if (!user?.id || !(user.tenantId || user.tenant?.id)) throw new Error("Workspace session is unavailable");
+  portalApi.setIdentity(user.tenantId || user.tenant.id, user.id);
   renderAuthenticatedProfile(data.user || {});
 }
 
@@ -1279,20 +1336,34 @@ async function loadFacebookSdk() {
       sdkScript.defer = true;
       sdkScript.crossOrigin = "anonymous";
       sdkScript.src = "https://connect.facebook.net/en_US/sdk.js";
-      sdkScript.onerror = () => reject(new Error("Unable to load Facebook SDK"));
+      sdkScript.onerror = () => {
+        sdkScript.remove();
+        reject(new Error("Unable to load Facebook SDK"));
+      };
       firstScript.parentNode.insertBefore(sdkScript, firstScript);
-    }));
+    })).catch(error => {
+      facebookSdkPromise = null;
+      throw error;
+    });
 
   return facebookSdkPromise;
 }
 
-async function loadMetaOnboardingSession() {
-  const data = await requestJson("/api/meta/onboarding-session", { method: "POST" });
-  metaOnboardingSession = {
-    state: data.state,
-    expiresAt: data.expiresAt
-  };
-  return metaOnboardingSession;
+function hasUsableMetaSession() {
+  return Boolean(metaOnboardingSession?.state && Date.parse(metaOnboardingSession.expiresAt) - Date.now() > 30000);
+}
+
+function loadMetaOnboardingSession() {
+  if (hasUsableMetaSession()) return Promise.resolve(metaOnboardingSession);
+  if (!metaOnboardingSessionPromise) {
+    metaOnboardingSessionPromise = requestJson("/api/meta/onboarding-session", { method: "POST" })
+      .then(data => {
+        metaOnboardingSession = { state: data.state, expiresAt: data.expiresAt };
+        if (!hasUsableMetaSession()) throw new Error("Unable to prepare a Meta signup session");
+        return metaOnboardingSession;
+      }).finally(() => { metaOnboardingSessionPromise = null; });
+  }
+  return metaOnboardingSessionPromise;
 }
 
 function launchEmbeddedSignup(FB, config, overrides = {}) {
@@ -1453,7 +1524,7 @@ function renderWabaTable() {
 
 function renderOnboardingStatus(tenant) {
   setupState.tenant = tenant || null;
-  if (tenant?.billing) {
+  if (tenant?.billing && !hasDetailedBilling) {
     setupState.billing = {
       ...setupState.billing,
       ...tenant.billing,
@@ -1524,8 +1595,8 @@ function renderOnboardingStatus(tenant) {
   renderWabaTable();
 }
 
-async function loadOnboardingStatus() {
-  const data = await requestJson("/api/meta/onboarding");
+async function loadOnboardingStatus(fresh = false) {
+  const data = await requestJson("/api/meta/onboarding", { fresh });
   renderOnboardingStatus(data.tenant);
 }
 
@@ -1817,14 +1888,17 @@ function updateSendRecipientSummary() {
   }
 }
 
-async function requestAllPages(path, field) {
+async function requestAllPages(path, field, { shouldContinue, ...options } = {}) {
   const items = [], cursors = new Set();
+  const revision = portalApi.revision(path);
   let after = "", data;
   do {
+    if (shouldContinue && !shouldContinue()) throw new DOMException("Request cancelled", "AbortError");
     const url = new URL(path, window.location.origin);
     url.searchParams.set("limit", "500");
     if (after) url.searchParams.set("after", after);
-    data = await requestJson(url.pathname + url.search);
+    data = await requestJson(url.pathname + url.search, options);
+    if (revision !== portalApi.revision(path)) throw new DOMException("Request cancelled", "AbortError");
     items.push(...(data[field] || []));
     after = data.nextCursor || "";
     if (after && cursors.has(after)) throw new Error("The next page could not be loaded. Please refresh.");
@@ -1833,9 +1907,9 @@ async function requestAllPages(path, field) {
   return { ...data, [field]: items };
 }
 
-async function loadContacts() {
+async function loadContacts(fresh = false) {
   if (!contactList) return;
-  const data = await requestAllPages("/api/contacts", "contacts");
+  const data = await requestAllPages("/api/contacts", "contacts", { fresh });
   setupState.contacts = data.contacts || [];
   renderContactRows(data.contacts || []);
   renderSendContactOptions(data.contacts || []);
@@ -1885,14 +1959,14 @@ function disableApprovedTemplateSelect(message = "No approved templates availabl
   updateWhatsAppPreview();
 }
 
-async function loadApprovedTemplates() {
+async function loadApprovedTemplates(fresh = false) {
   if (!sendTemplateSelect) return;
 
   try {
-    const data = await requestJson("/api/templates/approved");
+    const data = await requestJson("/api/templates/approved", { fresh });
     renderApprovedTemplateOptions(data.templates || []);
   } catch (error) {
-    disableApprovedTemplateSelect("No approved templates available");
+    if (error.name !== "AbortError" && error.status !== 429) disableApprovedTemplateSelect("No approved templates available");
   }
 }
 
@@ -2617,14 +2691,14 @@ function renderIntegrationTemplates() {
   }).join("");
 }
 
-async function loadIntegrationTemplates() {
+async function loadIntegrationTemplates(fresh = false) {
   if (!integrationTemplatesList || integrationTemplatesState.loading) return;
   integrationTemplatesState.loading = true;
   integrationTemplatesState.error = "";
   if (refreshIntegrationButton) refreshIntegrationButton.disabled = true;
   setIntegrationMessage("Loading approved report templates...");
   try {
-    const data = await requestJson("/api/templates/approved");
+    const data = await requestJson("/api/templates/approved", { fresh });
     integrationTemplatesState.templates = data.templates || [];
     integrationTemplatesState.loaded = true;
     setIntegrationMessage(["owner", "admin"].includes(setupState.user?.role) ? "" : "Workspace owners and admins can configure report field mappings.");
@@ -2638,7 +2712,7 @@ async function loadIntegrationTemplates() {
   }
 }
 
-refreshIntegrationButton?.addEventListener("click", loadIntegrationTemplates);
+refreshIntegrationButton?.addEventListener("click", () => loadIntegrationTemplates(true));
 
 const reportMappingModal = document.querySelector("[data-report-mapping-modal]");
 const reportMappingForm = document.querySelector("[data-report-mapping-form]");
@@ -2752,9 +2826,9 @@ document.addEventListener("keydown", event => {
   if (event.key === "Escape" && reportMappingModal && !reportMappingModal.hidden) closeReportMapping();
 });
 
-async function loadTemplates() {
+async function loadTemplates(fresh = false) {
   if (!templateStatusList) return;
-  const data = await requestJson("/api/templates");
+  const data = await requestJson("/api/templates", { fresh });
   setupState.templates = data.templates || [];
   renderTemplateStatusRows(data.templates || []);
   renderSetupProgress();
@@ -2966,6 +3040,7 @@ function getSendFailureMessage(error) {
 }
 
 async function loadSendHistory() {
+  if (!sendHistory && !statMessages && !statMessagesDetail) return;
   const data = await requestJson("/api/messages?limit=25");
   setupState.messages = data.messages || [];
   if (sendHistory) renderSendHistory(data.messages || []);
@@ -2999,9 +3074,9 @@ function renderApiKeys(apiKeys) {
   }).join("");
 }
 
-async function loadApiKeys() {
+async function loadApiKeys(fresh = false) {
   if (!apiKeyList) return;
-  const data = await requestJson("/api/developer/api-keys");
+  const data = await requestJson("/api/developer/api-keys", { fresh });
   setupState.apiKeys = data.apiKeys || [];
   renderApiKeys(setupState.apiKeys);
 }
@@ -3440,14 +3515,21 @@ function renderTemplateLibraryItems() {
   }).join("");
 }
 
+let templateLibraryRequest;
 async function loadTemplateLibrary({ append = false } = {}) {
   const host = document.querySelector("[data-template-library]");
-  if (!host || templateLibraryState.loading) return;
+  if (!host || currentPortalView !== "template-library" || (append && templateLibraryState.loading)) return;
+  clearTimeout(libSearchDebounce);
+  libSearchDebounce = null;
+  templateLibraryRequest?.abort();
+  const controller = new AbortController();
+  templateLibraryRequest = controller;
   templateLibraryState.loading = true;
   host.setAttribute('aria-busy', 'true');
   const controls = document.querySelectorAll('[data-lib-refresh], [data-lib-reload], [data-lib-more]');
   controls.forEach(button => { button.disabled = true; });
   if (!append) {
+    templateLibraryState.loaded = false;
     templateLibraryState.nextCursor = "";
     host.innerHTML = '<div class="empty-row">Loading Meta\'s template library...</div>';
     const resultCount = document.querySelector('[data-lib-results]');
@@ -3465,7 +3547,7 @@ async function loadTemplateLibrary({ append = false } = {}) {
     if (language) params.set("language", language);
     if (append && templateLibraryState.nextCursor) params.set("after", templateLibraryState.nextCursor);
 
-    const data = await requestJson(`/api/templates/library?${params}`);
+    const data = await requestJson(`/api/templates/library?${params}`, { signal: controller.signal });
     templateLibraryState.items = append
       ? [...templateLibraryState.items, ...(data.items || [])]
       : (data.items || []);
@@ -3473,13 +3555,17 @@ async function loadTemplateLibrary({ append = false } = {}) {
     templateLibraryState.loaded = true;
     renderTemplateLibraryItems();
   } catch (error) {
+    if (error.name === "AbortError") return;
     if (!append) host.innerHTML = `<div class="empty-row">${escapeText(error.message)}</div>`;
     setLibraryMessage(error.message, true);
     if (!append) document.querySelector('[data-lib-results]').textContent = 'Templates unavailable';
   } finally {
-    templateLibraryState.loading = false;
-    host.setAttribute('aria-busy', 'false');
-    controls.forEach(button => { button.disabled = false; });
+    if (templateLibraryRequest === controller) {
+      templateLibraryRequest = null;
+      templateLibraryState.loading = false;
+      host.setAttribute('aria-busy', 'false');
+      controls.forEach(button => { button.disabled = false; });
+    }
   }
 }
 
@@ -3716,21 +3802,13 @@ portalMenu.addEventListener("click", () => {
   portalMenu.setAttribute("aria-expanded", String(isOpen));
 });
 
-portalNavLinks.forEach((link) => {
-  link.addEventListener("click", (event) => {
-    event.preventDefault();
-    showPortalView(link.getAttribute("href").replace("#", ""));
-  });
-});
-
-document.querySelectorAll("a[href^='#']").forEach((link) => {
-  link.addEventListener("click", (event) => {
-    const viewId = link.getAttribute("href").replace("#", "");
-    if (!viewExists(viewId)) return;
-
-    event.preventDefault();
-    showPortalView(viewId);
-  });
+document.addEventListener("click", (event) => {
+  if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  const link = event.target.closest("a[href^='#']");
+  const viewId = link?.getAttribute("href").slice(1);
+  if (!viewExists(viewId)) return;
+  event.preventDefault();
+  showPortalView(viewId);
 });
 
 window.addEventListener("hashchange", () => {
@@ -3827,13 +3905,13 @@ document.addEventListener("click", async (event) => {
 });
 
 function runEmbeddedSignup({ button, onboardingType, setMessage }) {
-  if (button.disabled) return;
+  if (button.disabled || metaSignupInProgress) return;
 
   // Safari (and iOS) only allow a popup that is opened synchronously inside the
   // click gesture. FB.login opens a popup, so the SDK must already be loaded —
   // we cannot `await` the SDK first or Safari will block the popup. If the SDK
   // is not ready yet, kick off loading and ask the user to click once more.
-  if (!facebookSdk || !metaOnboardingSession?.state) {
+  if (!facebookSdk || !hasUsableMetaSession()) {
     setMessage("Preparing Meta login, one moment...");
     Promise.all([loadFacebookSdk(), loadMetaOnboardingSession()])
       .then(() => setMessage("Ready — click connect again to open Meta."))
@@ -3842,12 +3920,14 @@ function runEmbeddedSignup({ button, onboardingType, setMessage }) {
   }
 
   const { FB, config } = facebookSdk;
+  const onboardingState = metaOnboardingSession.state;
   if (!config.loginConfigId) {
     setMessage("Meta Embedded Signup configuration ID is missing", true);
     return;
   }
 
   button.disabled = true;
+  metaSignupInProgress = true;
   const originalText = button.textContent;
   button.textContent = "Opening Meta...";
   embeddedSignupSessionInfo = null;
@@ -3863,6 +3943,7 @@ function runEmbeddedSignup({ button, onboardingType, setMessage }) {
     loginPromise = launchEmbeddedSignup(FB, config, { onboardingType });
   } catch (error) {
     setMessage(error.message, true);
+    metaSignupInProgress = false;
     button.disabled = false;
     button.textContent = originalText;
     return;
@@ -3876,7 +3957,6 @@ function runEmbeddedSignup({ button, onboardingType, setMessage }) {
       }
 
       const sessionInfo = await waitForEmbeddedSignupSessionInfo();
-      const onboardingState = metaOnboardingSession.state;
       metaOnboardingSession = null;
 
       const result = await requestJson("/api/meta/embedded-signup/complete", {
@@ -3904,6 +3984,7 @@ function runEmbeddedSignup({ button, onboardingType, setMessage }) {
     })
     .catch((error) => setMessage(error.message, true))
     .finally(() => {
+      metaSignupInProgress = false;
       button.disabled = false;
       button.textContent = originalText;
     });
@@ -4013,7 +4094,7 @@ if (refreshContactsButton) {
   refreshContactsButton.addEventListener("click", async () => {
     try {
       setContactMessage("Refreshing contacts...");
-      await loadContacts();
+      await loadContacts(true);
       setContactMessage("Contacts refreshed.");
     } catch (error) {
       setContactMessage(error.message, true);
@@ -4220,7 +4301,7 @@ refreshSendDataButtons.forEach((button) => {
   button.addEventListener("click", async () => {
     try {
       setSendMessage("Refreshing sender data...");
-      await Promise.all([loadContacts(), loadGroups(), loadApprovedTemplates(), loadSendHistory(), loadMediaLibrary(true)]);
+      await Promise.all([loadContacts(true), loadGroups(true), loadApprovedTemplates(true), loadSendHistory(), loadMediaLibrary(true)]);
       setSendMessage("Sender data refreshed.");
     } catch (error) {
       setSendMessage(error.message, true);
@@ -4267,7 +4348,7 @@ if (refreshApiKeysButton) {
   refreshApiKeysButton.addEventListener("click", async () => {
     try {
       setApiMessage("Refreshing API keys...");
-      await loadApiKeys();
+      await loadApiKeys(true);
       setApiMessage("API keys refreshed.");
     } catch (error) {
       setApiMessage(error.message, true);
@@ -4443,7 +4524,7 @@ if (refreshTemplatesButton) {
     const original = refreshTemplatesButton.textContent;
     refreshTemplatesButton.textContent = "Refreshing...";
     try {
-      await loadTemplates();
+      await loadTemplates(true);
     } catch (error) {
       setTemplateMessage(error.message, true);
     } finally {
@@ -4456,17 +4537,18 @@ if (refreshTemplatesButton) {
 if (logoutButton) {
   logoutButton.addEventListener("click", async () => {
     closeProfileMenu();
+    portalLogoutPending = true;
     logoutButton.disabled = true;
     const originalText = logoutButton.textContent;
     logoutButton.textContent = "Logging out...";
 
     try {
       await requestJson("/api/auth/logout", { method: "POST" });
-      localStorage.removeItem("intercon_customer_portal_view");
-      window.location.replace("/");
+      leavePortalSession(true);
     } catch (error) {
-      window.alert("Logout failed. You are still signed in. " + error.message);
+      if (!inboxState.sessionEnded) window.alert("Logout failed. You are still signed in. " + error.message);
     } finally {
+      portalLogoutPending = false;
       logoutButton.disabled = false;
       logoutButton.textContent = originalText;
     }
@@ -4795,6 +4877,7 @@ const inboxPhoneMedia = window.matchMedia("(max-width: 560px)");
 const INBOX_POLL_MS = 15000;
 const INBOX_UNREAD_POLL_MS = 30000;
 const INBOX_STATUS_REFRESH_MS = 60000;
+const INBOX_LIVE_UNREAD_POLL_MS = 120000;
 const INBOX_WS_RECONNECT_MAX_MS = 30000;
 
 const inboxState = {
@@ -4807,15 +4890,20 @@ const inboxState = {
   lastMessageRefreshAt: 0,
   search: "",
   pollTimer: null,
-  unreadTimer: null,
+  pollAt: 0,
+  activeRequest: null,
+  sendingReplies: new Set(),
+  refreshing: false,
+  refreshNeeded: false,
+  threadRefreshNeeded: false,
+  refreshInProgress: false,
   realtimeSocket: null,
   realtimeReconnectTimer: null,
   realtimeReconnectDelay: 1000,
   realtimeStarted: false,
   sessionEnded: false,
   realtimePulseTimer: null,
-  loadingActive: false,
-  polling: false
+  loadingActive: false
 };
 
 function getInitials(value) {
@@ -5033,8 +5121,12 @@ function mergeInboxMessages(data, older = false) {
   if (button) button.hidden = !inboxState.olderCursor;
 }
 
-async function acknowledgeInboxMessages(conversationId, messages) {
-  if (document.hidden || document.getElementById("inbox")?.hidden || inboxState.activeId !== conversationId || !messages?.length) return;
+async function acknowledgeInboxMessages(conversationId, messages, conversation) {
+  if (!isInboxViewVisible() || inboxState.activeId !== conversationId || !messages?.length) return;
+  if (conversation?.unreadCount === 0) {
+    markActiveConversationReadInList();
+    return;
+  }
   const data = await requestJson("/api/inbox/conversations/" + conversationId + "/read", {
     method: "POST", body: JSON.stringify({ throughMessageId: messages.at(-1).id })
   });
@@ -5044,11 +5136,12 @@ async function acknowledgeInboxMessages(conversationId, messages) {
 document.querySelector("[data-inbox-older]")?.addEventListener("click", async (event) => {
   const button = event.currentTarget, conversationId = inboxState.activeId;
   if (!conversationId || !inboxState.olderCursor) return;
+  const loadToken = inboxState.activeLoadToken;
   button.disabled = true;
   try {
     const data = await requestJson("/api/inbox/conversations/" + conversationId + "/messages?before=" + encodeURIComponent(inboxState.olderCursor));
-    if (inboxState.activeId === conversationId) mergeInboxMessages(data, true);
-  } catch (error) { setInboxStatus(error.message, true); }
+    if (inboxState.activeLoadToken === loadToken) mergeInboxMessages(data, true);
+  } catch (error) { if (inboxState.activeLoadToken === loadToken) setInboxStatus(error.message, true); }
   finally { button.disabled = false; }
 });
 
@@ -5139,7 +5232,7 @@ function applyInboxWindowState(conversation) {
       ? "You can message this customer using an approved template."
       : "Type a message";
   }
-  if (inboxSendButton) inboxSendButton.disabled = disabled;
+  if (inboxSendButton) inboxSendButton.disabled = disabled || inboxState.sendingReplies.has(inboxState.activeId);
 
   if (inboxWindowNote) {
     inboxWindowNote.hidden = true;
@@ -5206,23 +5299,26 @@ function showInboxEmptyPane() {
   }
 }
 
-async function loadInboxConversations(silent = false) {
+async function loadInboxConversations(silent = false, shouldContinue) {
   if (!inboxThreads) return;
   try {
-    const data = await requestAllPages("/api/inbox/conversations", "conversations");
+    const data = await requestAllPages("/api/inbox/conversations", "conversations", { shouldContinue });
     if (inboxState.sessionEnded) return;
     inboxState.conversations = (data.conversations || []).sort((a, b) => new Date(b.lastMessageAt) - new Date(a.lastMessageAt));
     updateInboxRailBadge(data.totalUnread || 0);
     renderInboxConversations();
   } catch (error) {
-    if (!silent) {
+    if (!silent && error.name !== "AbortError") {
       inboxThreads.innerHTML = `<div class="inbox-empty">${escapeHtml(error.message)}</div>`;
     }
   }
 }
 
 async function openInboxConversation(conversationId) {
-  if (!conversationId) return;
+  if (!conversationId || (inboxState.loadingActive && inboxState.activeId === conversationId)) return;
+  inboxState.activeRequest?.abort();
+  const controller = new AbortController();
+  inboxState.activeRequest = controller;
   const loadToken = ++inboxState.activeLoadToken;
   inboxState.activeId = conversationId;
   inboxState.messages = [];
@@ -5243,14 +5339,14 @@ async function openInboxConversation(conversationId) {
   updateInboxActiveThread();
 
   try {
-    const data = await requestJson(`/api/inbox/conversations/${conversationId}/messages`);
+    const data = await requestJson(`/api/inbox/conversations/${conversationId}/messages`, { signal: controller.signal });
     if (inboxState.activeId !== conversationId || inboxState.activeLoadToken !== loadToken) return;
     if (inboxMessagesEl) inboxMessagesEl.setAttribute("aria-busy", "false");
     mergeInboxMessages(data);
     applyInboxWindowState(data.conversation);
     inboxState.activeLastMessageAt = data.conversation?.lastMessageAt || "";
     inboxState.lastMessageRefreshAt = Date.now();
-    await acknowledgeInboxMessages(conversationId, data.messages);
+    await acknowledgeInboxMessages(conversationId, data.messages, data.conversation);
   } catch (error) {
     if (inboxState.activeId !== conversationId || inboxState.activeLoadToken !== loadToken) return;
     if (inboxMessagesEl) inboxMessagesEl.setAttribute("aria-busy", "false");
@@ -5259,32 +5355,44 @@ async function openInboxConversation(conversationId) {
     }
     setInboxStatus(error.message, true);
   } finally {
+    if (inboxState.activeRequest === controller) inboxState.activeRequest = null;
     if (inboxState.activeLoadToken === loadToken) inboxState.loadingActive = false;
+    if (inboxState.threadRefreshNeeded) scheduleInboxRefresh(true);
   }
 }
 
 async function refreshActiveConversation() {
-  if (!inboxState.activeId || inboxState.loadingActive) return;
+  if (!isInboxViewVisible() || !inboxState.activeId || inboxState.loadingActive || inboxState.refreshInProgress) return;
+  const loadToken = inboxState.activeLoadToken;
+  const controller = new AbortController();
+  inboxState.activeRequest = controller;
+  inboxState.refreshInProgress = true;
   const conversationId = inboxState.activeId;
   try {
-    const data = await requestJson(`/api/inbox/conversations/${conversationId}/messages`);
-    if (!data.conversation || inboxState.activeId !== conversationId || inboxState.loadingActive) return;
+    const data = await requestJson(`/api/inbox/conversations/${conversationId}/messages`, { signal: controller.signal });
+    if (!data.conversation || inboxState.activeLoadToken !== loadToken || !isInboxViewVisible()) return;
     mergeInboxMessages(data);
     applyInboxWindowState(data.conversation);
-    await acknowledgeInboxMessages(conversationId, data.messages);
     inboxState.activeLastMessageAt = data.conversation.lastMessageAt || "";
     inboxState.lastMessageRefreshAt = Date.now();
+    await acknowledgeInboxMessages(conversationId, data.messages, data.conversation);
   } catch (error) {
     // Silent during polling.
+  } finally {
+    if (inboxState.activeRequest === controller) inboxState.activeRequest = null;
+    inboxState.refreshInProgress = false;
+    if (inboxState.threadRefreshNeeded) scheduleInboxRefresh(true);
   }
 }
 
 async function sendInboxReply() {
   const conversationId = inboxState.activeId;
-  if (!conversationId || !inboxInput) return;
+  const loadToken = inboxState.activeLoadToken;
+  if (!conversationId || !inboxInput || inboxState.sendingReplies.has(conversationId)) return;
 
   const text = inboxInput.value.trim();
   if (!text) return;
+  inboxState.sendingReplies.add(conversationId);
 
   if (inboxSendButton) inboxSendButton.disabled = true;
   setInboxStatus("");
@@ -5294,16 +5402,19 @@ async function sendInboxReply() {
       method: "POST",
       body: JSON.stringify({ text })
     });
-    inboxInput.value = "";
-    autoGrowInboxInput();
-    if (data.conversation) applyInboxWindowState(data.conversation);
-    await refreshActiveConversation();
+    if (inboxState.activeLoadToken === loadToken) {
+      if (inboxInput.value.trim() === text) inboxInput.value = "";
+      autoGrowInboxInput();
+      if (data.conversation) applyInboxWindowState(data.conversation);
+      await refreshActiveConversation();
+    }
     await loadInboxConversations(true);
     void loadBilling({ summary: true }).catch(() => null);
   } catch (error) {
-    setInboxStatus(error.message, true);
+    if (inboxState.activeLoadToken === loadToken) setInboxStatus(error.message, true);
   } finally {
-    if (inboxSendButton) inboxSendButton.disabled = !inboxState.activeWindowOpen;
+    inboxState.sendingReplies.delete(conversationId);
+    if (inboxState.activeLoadToken === loadToken && inboxSendButton) inboxSendButton.disabled = !inboxState.activeWindowOpen;
   }
 }
 
@@ -5353,35 +5464,26 @@ function autoGrowInboxInput() {
 }
 
 async function pollInboxUnread() {
-  // The visible inbox conversation-list response already contains this count.
-  if (isInboxViewVisible()) return;
   try {
     const data = await requestJson("/api/inbox/unread");
-    updateInboxRailBadge(data.totalUnread || 0);
+    if (!isInboxViewVisible() && !inboxState.sessionEnded) updateInboxRailBadge(data.totalUnread || 0);
   } catch (error) {
     // Ignore polling errors.
   }
 }
 
-async function pollInboxView() {
-  if (!isInboxViewVisible() || inboxState.polling) return;
-  inboxState.polling = true;
-
-  try {
-    await loadInboxConversations(true);
-
-    const activeConversation = inboxState.conversations.find((item) => item.id === inboxState.activeId);
-    const lastMessageChanged = Boolean(
-      activeConversation
-      && String(activeConversation.lastMessageAt || "") !== String(inboxState.activeLastMessageAt || "")
-    );
-    const statusRefreshDue = Date.now() - inboxState.lastMessageRefreshAt >= INBOX_STATUS_REFRESH_MS;
-
-    if (inboxState.activeId && (lastMessageChanged || statusRefreshDue)) {
-      await refreshActiveConversation();
+async function pollInboxView(force) {
+  await loadInboxConversations(true, isInboxViewVisible);
+  if (!isInboxViewVisible()) return;
+  const active = inboxState.conversations.find(item => item.id === inboxState.activeId);
+  if (force || active?.lastMessageAt !== inboxState.activeLastMessageAt
+    || Date.now() - inboxState.lastMessageRefreshAt >= INBOX_STATUS_REFRESH_MS) {
+    if (inboxState.loadingActive || inboxState.refreshInProgress) {
+      inboxState.threadRefreshNeeded = true;
+      return;
     }
-  } finally {
-    inboxState.polling = false;
+    inboxState.threadRefreshNeeded = false;
+    await refreshActiveConversation();
   }
 }
 
@@ -5391,7 +5493,7 @@ function getInboxRealtimeUrl() {
 }
 
 function scheduleInboxRealtimeReconnect() {
-  if (!inboxState.realtimeStarted || inboxState.realtimeReconnectTimer) return;
+  if (document.hidden || !inboxState.realtimeStarted || inboxState.realtimeReconnectTimer) return;
   setInboxRealtimeState("reconnecting", "Reconnecting");
   const delay = inboxState.realtimeReconnectDelay;
   inboxState.realtimeReconnectDelay = Math.min(
@@ -5404,56 +5506,34 @@ function scheduleInboxRealtimeReconnect() {
   }, delay);
 }
 
-async function refreshInboxFromRealtime(event) {
-  const eventConversationId = event?.conversationId ? String(event.conversationId) : "";
-  const activeConversationUpdated = Boolean(
-    eventConversationId
-    && inboxState.activeId
-    && String(inboxState.activeId) === eventConversationId
-  );
-
-  if (!isInboxViewVisible()) {
-    await pollInboxUnread();
-    return;
-  }
-
-  if (activeConversationUpdated) {
-    await refreshActiveConversation();
-    await loadInboxConversations(true);
-    pulseInboxRealtimeUpdate(event?.action === "message_sent" ? "Message sent" : "New message");
-    return;
-  }
-
-  await loadInboxConversations(true);
-
-  // Older events may not include a conversation id. Keep the active pane fresh
-  // in that case without waiting for the fallback poll interval.
-  if (inboxState.activeId && !eventConversationId) {
-    await refreshActiveConversation();
-  }
-}
-
-let inboxRealtimeRefreshTimer = null;
-let inboxRealtimeRefreshNeeded = false;
-let inboxRealtimeRefreshing = false;
 let inboxStatusRenderFrame = null;
 
-function queueInboxRealtimeRefresh() {
-  if (inboxState.sessionEnded) return;
-  inboxRealtimeRefreshNeeded = true;
-  if (inboxRealtimeRefreshing || inboxRealtimeRefreshTimer) return;
-  inboxRealtimeRefreshTimer = setTimeout(async () => {
-    inboxRealtimeRefreshTimer = null;
-    if (inboxState.loadingActive) { queueInboxRealtimeRefresh(); return; }
-    inboxRealtimeRefreshNeeded = false;
-    inboxRealtimeRefreshing = true;
-    try { await refreshInboxFromRealtime(); }
-    catch { if (isInboxViewVisible()) await pollInboxView(); }
-    finally {
-      inboxRealtimeRefreshing = false;
-      if (inboxRealtimeRefreshNeeded) queueInboxRealtimeRefresh();
+function scheduleInboxRefresh(immediate = false, debounceMs = 100) {
+  if (immediate) inboxState.refreshNeeded = true;
+  if (inboxState.refreshing || document.hidden || !inboxState.realtimeStarted || inboxState.sessionEnded) return;
+  const live = inboxState.realtimeSocket && inboxState.realtimeSocket.readyState === window.WebSocket.OPEN;
+  const fallback = isInboxViewVisible() ? (live ? INBOX_STATUS_REFRESH_MS : INBOX_POLL_MS)
+    : (live ? INBOX_LIVE_UNREAD_POLL_MS : INBOX_UNREAD_POLL_MS);
+  const until = portalApi.availableAt("/api/inbox/unread");
+  const delay = Math.min(2147483647, Math.max(until - Date.now(), inboxState.refreshNeeded ? debounceMs : fallback));
+  const nextAt = Date.now() + delay;
+  if (inboxState.pollAt && inboxState.pollAt <= nextAt) return;
+  clearTimeout(inboxState.pollTimer);
+  inboxState.pollAt = nextAt;
+  inboxState.pollTimer = setTimeout(async () => {
+    inboxState.pollAt = 0;
+    if (document.hidden || inboxState.sessionEnded) return;
+    const force = inboxState.refreshNeeded;
+    inboxState.refreshNeeded = false;
+    inboxState.refreshing = true;
+    try {
+      if (isInboxViewVisible()) await pollInboxView(force);
+      else await pollInboxUnread();
+    } finally {
+      inboxState.refreshing = false;
+      scheduleInboxRefresh();
     }
-  }, 100);
+  }, delay);
 }
 
 function canAdvanceInboxStatus(current, next) {
@@ -5483,9 +5563,12 @@ function applyInboxDeliveryStatus(event) {
 }
 
 function handleInboxRealtimeEvent(event) {
-  if (event?.type !== "inbox:updated") return;
+  if (document.hidden || event?.type !== "inbox:updated") return;
   if (event.action === "status_updated" && applyInboxDeliveryStatus(event)) return;
-  queueInboxRealtimeRefresh();
+  if (isInboxViewVisible() && event.conversationId === inboxState.activeId && event.action === "message_received") {
+    pulseInboxRealtimeUpdate();
+  }
+  scheduleInboxRefresh(true);
 }
 
 function connectInboxRealtime() {
@@ -5493,7 +5576,9 @@ function connectInboxRealtime() {
     setInboxRealtimeState("fallback", "Refresh");
     return;
   }
-  if (inboxState.realtimeSocket) return;
+  if (document.hidden || inboxState.realtimeSocket) return;
+  clearTimeout(inboxState.realtimeReconnectTimer);
+  inboxState.realtimeReconnectTimer = null;
 
   setInboxRealtimeState("connecting", "Connecting");
   const socket = new WebSocket(getInboxRealtimeUrl());
@@ -5503,7 +5588,7 @@ function connectInboxRealtime() {
     inboxState.realtimeReconnectDelay = 1000;
     setInboxRealtimeState("live", "Live");
     // Fetch durable state after reconnect; the notification channel has no replay.
-    queueInboxRealtimeRefresh();
+    scheduleInboxRefresh(true);
   });
 
   socket.addEventListener("message", (message) => {
@@ -5519,21 +5604,12 @@ function connectInboxRealtime() {
   socket.addEventListener("close", (event) => {
     if (inboxState.realtimeSocket === socket) inboxState.realtimeSocket = null;
     if (event.code === 1008) {
-      inboxState.realtimeStarted = false;
-      inboxState.sessionEnded = true;
-      clearTimeout(inboxRealtimeRefreshTimer); inboxRealtimeRefreshTimer = null;
-      clearTimeout(inboxState.realtimeReconnectTimer); inboxState.realtimeReconnectTimer = null;
-      inboxRealtimeRefreshNeeded = false;
-      inboxState.activeLoadToken++;
-      inboxState.activeId = null; inboxState.messages = []; inboxState.conversations = [];
-      inboxMessagesEl?.replaceChildren(); inboxThreads?.replaceChildren();
-      stopInboxPolling();
-      setInboxRealtimeState("fallback", "Sign in again");
-      setInboxStatus("Your session ended. Sign in again to receive messages.", true);
+      if (!portalLogoutPending) leavePortalSession(false);
       return;
     }
     if (inboxState.realtimeStarted) setInboxRealtimeState("reconnecting", "Reconnecting");
     scheduleInboxRealtimeReconnect();
+    scheduleInboxRefresh();
   });
 
   socket.addEventListener("error", () => {
@@ -5548,29 +5624,9 @@ function startInboxRealtime() {
   connectInboxRealtime();
 }
 
-function startInboxView() {
-  if (inboxState.sessionEnded) return;
-  loadInboxConversations();
-  if (inboxState.activeId) refreshActiveConversation();
-
-  if (inboxState.pollTimer) clearInterval(inboxState.pollTimer);
-  inboxState.pollTimer = setInterval(pollInboxView, INBOX_POLL_MS);
-}
-
-function stopInboxPolling() {
-  if (inboxState.pollTimer) {
-    clearInterval(inboxState.pollTimer);
-    inboxState.pollTimer = null;
-  }
-}
-
 function onPortalViewShown(viewId) {
-  if (["blacklist", "optout"].includes(viewId)) loadSuppressionList(viewId === "blacklist" ? "blocked" : "opted_out");
-  if (viewId === "inbox") {
-    startInboxView();
-  } else {
-    stopInboxPolling();
-  }
+  if (["blacklist", "optout"].includes(viewId)) loadSuppressionList(viewId === "blacklist" ? "blocked" : "opted_out", false);
+  if (viewId === "inbox") scheduleInboxRefresh(true);
   if (viewId === "media-library") loadMediaLibrary();
   if (viewId === "send-whatsapp") {
     Promise.all([
@@ -5603,8 +5659,8 @@ function onPortalViewShown(viewId) {
     loadFacebookSdk().catch(() => {});
     loadMetaOnboardingSession().catch(() => {});
   }
-  if (["billing", "payments", "send-whatsapp", "inbox", "chatbot"].includes(viewId)) {
-    loadBilling({ summary: !["billing", "payments"].includes(viewId) }).catch((error) => {
+  if (["billing", "payments", "send-whatsapp"].includes(viewId)) {
+    loadBilling({ summary: viewId === "send-whatsapp", fresh: false }).catch((error) => {
       if (billingMessage) {
         billingMessage.textContent = error.message;
         billingMessage.classList.add("error");
@@ -5616,16 +5672,6 @@ function onPortalViewShown(viewId) {
   }
   if (viewId === "integration") {
     loadIntegrationTemplates();
-  }
-  if (viewId === "home" || viewId === "setup") {
-    Promise.allSettled([
-      loadOnboardingStatus(),
-      loadBilling(),
-      loadContacts(),
-      loadTemplates(),
-      loadSendHistory(),
-      loadApiKeys()
-    ]);
   }
 }
 
@@ -5687,11 +5733,14 @@ if (inboxInput) {
 }
 
 document.addEventListener("visibilitychange", () => {
-  if (isInboxViewVisible()) {
-    pollInboxView();
-  } else if (document.visibilityState === "visible") {
-    pollInboxUnread();
-    if (inboxState.realtimeStarted && !inboxState.realtimeSocket) connectInboxRealtime();
+  if (document.hidden) {
+    clearTimeout(inboxState.pollTimer);
+    inboxState.pollAt = 0;
+    clearTimeout(inboxState.realtimeReconnectTimer);
+    inboxState.realtimeReconnectTimer = null;
+  } else if (inboxState.realtimeStarted) {
+    connectInboxRealtime();
+    scheduleInboxRefresh(true);
   }
 });
 
@@ -5773,10 +5822,10 @@ function renderGroups(segments) {
   `).join("");
 }
 
-async function loadGroups() {
+async function loadGroups(fresh = false) {
   if (!groupList) return;
   try {
-    const data = await requestJson("/api/contacts/segments");
+    const data = await requestJson("/api/contacts/segments", { fresh });
     setupState.groups = data.segments || [];
     renderGroups(setupState.groups);
     renderSendGroupOptions(setupState.groups);
@@ -5885,7 +5934,7 @@ document.addEventListener("keydown", (event) => {
 });
 
 if (refreshGroupsButton) {
-  refreshGroupsButton.addEventListener("click", () => loadGroups());
+  refreshGroupsButton.addEventListener("click", () => loadGroups(true));
 }
 
 function defaultChatbotNodes() {
@@ -6989,36 +7038,75 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
-showPortalView(getInitialViewId(), false);
-renderApiBaseUrl();
-loadAuthenticatedProfile()
-  .then(startInboxRealtime)
-  .catch(() => {
-    window.location.replace("/");
-  });
+const portalSessionEvent = "intercon_portal_session_changed";
 
-// Covers browsers where the portal gets restored from back/forward cache
-// despite the no-store header (e.g. after logout) — re-check the session
-// instead of leaving stale account data on screen.
-window.addEventListener("pageshow", (event) => {
-  if (event.persisted) {
-    loadAuthenticatedProfile()
-      .then(startInboxRealtime)
-      .catch(() => window.location.replace("/"));
-  }
-});
-
-// Preload the Facebook SDK at startup so the Meta onboarding popup can open
-// synchronously inside the click gesture (required by Safari's popup blocker).
-loadFacebookSdk().catch(() => {});
-
-// Keep the Inbox rail badge live regardless of the current view.
-pollInboxUnread();
-if (inboxRailBadge) {
-  inboxState.unreadTimer = setInterval(pollInboxUnread, INBOX_UNREAD_POLL_MS);
+function clearPortalSession() {
+  inboxState.sessionEnded = true;
+  inboxState.realtimeStarted = false;
+  inboxState.activeLoadToken++;
+  clearTimeout(inboxState.pollTimer);
+  clearTimeout(inboxState.realtimeReconnectTimer);
+  clearTimeout(inboxState.windowTimer);
+  clearTimeout(inboxState.realtimePulseTimer);
+  clearTimeout(requestNoticeTimer);
+  clearTimeout(portalStartTimer);
+  cancelAnimationFrame(inboxStatusRenderFrame);
+  inboxState.realtimeSocket?.close();
+  portalApi.setIdentity();
+  setupState.user = null;
+  setupState.tenant = null;
+  if (apiGeneratedKey) apiGeneratedKey.textContent = "";
+  document.body.hidden = true;
 }
 
-async function loadSuppressionList(status) {
+function leavePortalSession(loggedOut) {
+  if (inboxState.sessionEnded) return;
+  clearPortalSession();
+  if (loggedOut) {
+    localStorage.removeItem("intercon_customer_portal_view");
+    try { localStorage.setItem(portalSessionEvent, crypto.randomUUID()); } catch {}
+  }
+  window.location.replace("/");
+}
+
+async function startPortal() {
+  try {
+    await loadAuthenticatedProfile();
+    if (inboxState.sessionEnded) return;
+    portalViews.forEach(view => { view.inert = false; });
+    startInboxRealtime();
+    onPortalViewShown(currentPortalView);
+    scheduleInboxRefresh(true, 10);
+  } catch (error) {
+    if (inboxState.sessionEnded) return;
+    if (error.status === 401) {
+      leavePortalSession(false);
+      return;
+    }
+    if (error.status !== 429) {
+      requestStatus.textContent = "Could not load your workspace. Refresh this view to try again.";
+      requestNotice.hidden = false;
+      requestRetry.hidden = false;
+      return;
+    }
+    portalStartTimer = setTimeout(startPortal, Math.min(2147483647, Math.max(100, error.retryAt - Date.now())));
+  }
+}
+
+window.addEventListener("storage", event => {
+  if (event.key !== portalSessionEvent) return;
+  clearPortalSession();
+  window.location.reload();
+});
+// A restored page must establish its current account before showing old DOM.
+window.addEventListener("pagehide", event => { if (event.persisted) clearPortalSession(); });
+window.addEventListener("pageshow", event => { if (event.persisted) window.location.reload(); });
+portalViews.forEach(view => { view.inert = true; });
+showPortalView(getInitialViewId(), false);
+renderApiBaseUrl();
+void startPortal();
+
+async function loadSuppressionList(status, fresh = true) {
   const host = document.querySelector('[data-suppression-list="' + status + '"]');
   if (!host) return;
   const count = document.querySelector('[data-suppression-count="' + status + '"]');
@@ -7030,7 +7118,7 @@ async function loadSuppressionList(status) {
   };
   showState('Loading contacts...');
   try {
-    const data = await requestAllPages('/api/contacts?status=' + status, 'contacts');
+    const data = await requestAllPages('/api/contacts?status=' + status, 'contacts', { fresh });
     host.replaceChildren();
     if (count) count.textContent = data.contacts.length;
     if (!data.contacts.length) {
@@ -7082,7 +7170,11 @@ async function loadSuppressionList(status) {
       action.className = 'suppression-row-action'; action.append(button);
       row.append(text, type, reason, date, action); host.append(row);
     }
-  } catch (error) { showState(error.message); if (count) count.textContent = '—'; }
+  } catch (error) {
+    if (error.name === "AbortError") return;
+    showState(error.message);
+    if (count) count.textContent = '—';
+  }
 }
 function setSuppressionFormOpen(status, open) {
   const form = document.querySelector('[data-suppression-form="' + status + '"]');
@@ -7100,7 +7192,7 @@ document.querySelectorAll('[data-cancel-suppression]').forEach(button => button.
 }));
 document.querySelectorAll('[data-refresh-suppression]').forEach(button => button.addEventListener('click', async () => {
   button.disabled = true;
-  try { await loadSuppressionList(button.dataset.refreshSuppression); }
+  try { await loadSuppressionList(button.dataset.refreshSuppression, true); }
   finally { button.disabled = false; }
 }));
 document.querySelectorAll('[data-suppression-form]').forEach(form => form.addEventListener('submit', async event => {

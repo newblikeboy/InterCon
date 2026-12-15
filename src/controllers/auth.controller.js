@@ -1,5 +1,5 @@
 const asyncHandler = require("../utils/asyncHandler");
-const { signAuthToken, setAuthCookie, clearAuthCookie, verifyAuthToken } = require("../services/authToken.service");
+const { signAuthToken, setAuthCookie, clearAuthCookie, verifyPortalCookie } = require("../services/authToken.service");
 const authService = require("../services/auth.service");
 const User = require("../models/User");
 const sessionCache = require("../services/sessionCache.service");
@@ -79,7 +79,8 @@ const session = asyncHandler(async (req, res) => {
   }
 
   try {
-    const payload = verifyAuthToken(token);
+    const payload = verifyPortalCookie(req);
+    if (!payload) return res.json({ success: true, authenticated: false });
     const user = await sessionCache.getUser(payload.sub);
     const authenticated = Boolean(
       user

@@ -741,8 +741,8 @@ async function run() {
   assert.equal(await page.locator("[data-trial-usage]").isVisible(), false);
   results.push({ check: "message usage visible only on plan page and fits desktop/mobile; repeat sends count; pending sends separate; keyboard plan link; 0/20 and 19/20 allow actions; 20/20 prompts payment across reload; paid access hides card", passed: true });
   await page.goto(origin + "/admin");
-  await page.waitForFunction(() => document.querySelector("[data-admin-records]")?.textContent.includes("Test Shop"));
   await page.waitForFunction(() => document.querySelector("[data-admin-stats]")?.textContent.includes("20"));
+  assert.equal(await page.locator("[data-admin-records]").textContent(), "", "The overview leaves record loading to the record view");
   assert.equal(await page.locator("[data-admin-identity]").innerText(), "admin@example.test");
   assert.match(await page.locator("[data-admin-revenue]").innerText(), /6,000/);
   await page.screenshot({ path: path.join(output, "admin-mobile.png") });

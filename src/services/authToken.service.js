@@ -60,9 +60,23 @@ function verifyAuthToken(token) {
   });
 }
 
+const cookiePayloads = new WeakMap();
+
+function verifyPortalCookie(req) {
+  if (cookiePayloads.has(req)) return cookiePayloads.get(req);
+  let payload = null;
+  const token = req.cookies?.[env.authCookieName];
+  if (typeof token === "string" && token) {
+    try { payload = verifyAuthToken(token); } catch { /* A rejected cookie has no verified identity. */ }
+  }
+  cookiePayloads.set(req, payload);
+  return payload;
+}
+
 module.exports = {
   signAuthToken,
   setAuthCookie,
   clearAuthCookie,
+  verifyPortalCookie,
   verifyAuthToken
 };

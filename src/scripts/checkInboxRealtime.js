@@ -78,7 +78,7 @@ async function run() {
   for (const event of outgoing) {
     assert.ok(Object.keys(event).every(key => ["type", "action", "at", "conversationId", "messageId", "status"].includes(key)));
   }
-  const directory = path.resolve("docs/review-2026-09-06/realtime");
+  const directory = path.resolve(process.env.UI_CHECK_OUTPUT_DIR || "docs/review-2026-09-06/realtime");
   fs.mkdirSync(directory, { recursive: true });
   await page.screenshot({ path: path.join(directory, "inbox-live-mobile.png") });
   assert.deepEqual(errors, []);

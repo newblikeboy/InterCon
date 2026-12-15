@@ -293,6 +293,7 @@ authForms.forEach((form) => {
         form.reset();
       } else {
         setFormMessage(form, data.message || "Success");
+        try { localStorage.setItem("intercon_portal_session_changed", String(Date.now())); } catch {}
         // replace(), not href=, so the landing/login page isn't left in
         // history — pressing back from the portal won't land back here.
         window.location.replace("/customer");

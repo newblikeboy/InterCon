@@ -50,9 +50,11 @@
     form.elements.segment.value = segment;
     form.elements.q.placeholder = state.kind === "users" ? "Search name, email or phone…" : state.kind === "tenants" ? "Search business, email or phone…" : "Search record references…";
   }
-  function showView(view, kind = state.kind, segment = "") {
+  let recordRequest;
+  function showView(view, kind = state.kind, segment = "", { filterStatus, period = null } = {}) {
+    recordRequest?.abort();
     ++state.version;
-    state.view = view; state.kind = kind; state.cursor = null; state.period = null;
+    state.view = view; state.kind = kind; state.cursor = null; state.period = period;
     $("[data-admin-overview]").hidden = view !== "overview";
     $("[data-admin-record-panel]").hidden = view !== "records";
     $("[data-admin-health-panel]").hidden = view !== "health";
@@ -68,7 +70,11 @@
       const active = view === "records" ? button.dataset.records === kind && (button.dataset.segment || "") === segment : button.dataset.adminView === view;
       if (active) button.setAttribute("aria-current", "page"); else button.removeAttribute("aria-current");
     });
-    if (view === "records") { configureFilters(segment); loadRecords(); }
+    if (view === "records") {
+      configureFilters(segment);
+      if (filterStatus) $("[data-admin-filters]").elements.status.value = filterStatus;
+      loadRecords();
+    }
     else { renderDashboard(); status(""); }
     if (view === "pathology") document.dispatchEvent(new Event("admin:pathology"));
   }
@@ -98,6 +104,10 @@
     host.innerHTML = `<table><thead><tr>${state.fields.map(field => `<th scope="col">${escape(labels[field] || human(field))}</th>`).join("")}${withActions ? '<th scope="col">Actions</th>' : ""}</tr></thead><tbody>${state.rows.map(row => `<tr>${state.fields.map(field => `<td>${cell(row, field)}</td>`).join("")}${withActions ? `<td><div class="row-actions">${actions(row)}</div></td>` : ""}</tr>`).join("")}</tbody></table>`;
   }
   async function loadRecords(append = false) {
+    if (state.view !== "records") return;
+    recordRequest?.abort();
+    const controller = new AbortController();
+    recordRequest = controller;
     const token = ++state.version, kind = state.kind, params = filterParams();
     if (append && state.cursor) params.set("after", state.cursor);
     $("[data-admin-more]").disabled = true;
@@ -105,7 +115,7 @@
     status("Loading " + titles[kind].toLowerCase() + "…");
     if (!append) { state.rows = []; $("[data-admin-records]").innerHTML = '<div class="empty-state">Loading records…</div>'; }
     try {
-      const data = await request("/api/admin/records/" + kind + "?" + params);
+      const data = await request("/api/admin/records/" + kind + "?" + params, { signal: controller.signal });
       if (token !== state.version) return;
       state.rows = append ? state.rows.concat(data.records || []) : data.records || [];
       state.fields = data.fields || []; state.cursor = data.nextCursor;
@@ -114,7 +124,10 @@
       $("[data-admin-record-note]").textContent = kind === "payments" || kind === "orders" ? `Amounts displayed in currency units. Date range: ${params.get("from") || "all time"} to ${params.get("to") || "today"} (India time). Change revenue dates on Overview.` : kind === "users" ? "Disabling a user or signing them out invalidates their existing sessions. Platform administrator accounts are protected." : kind === "tenants" ? "Paid access uses the current plan and expiry. Manual access grants are listed separately. Open a workspace to see its members, usage and payments." : kind === "messages" ? "Only queued or scheduled messages can be cancelled. Unknown provider outcomes are never automatically resent." : kind === "webhooks" ? "Failed and retrying events can be returned to the webhook worker queue." : kind === "audit" ? "Every administrative change includes an actor, a reason and recorded before/after values." : "Live records from all workspaces.";
       if (state.view === "records") status(state.rows.length + " records displayed.");
     } catch (error) { if (token === state.version) { status(error.message, true); $("[data-admin-records]").innerHTML = '<div class="empty-state">Could not load records. Try Refresh data.</div>'; } }
-    finally { if (token === state.version) { $("[data-admin-more]").disabled = false; $("[data-admin-records]").setAttribute("aria-busy", "false"); } }
+    finally {
+      if (recordRequest === controller) recordRequest = null;
+      if (token === state.version) { $("[data-admin-more]").disabled = false; $("[data-admin-records]").setAttribute("aria-busy", "false"); }
+    }
   }
   const revenueAmount = (rows, statusValue = "captured") => (rows || []).filter(row => row.currency === state.currency && row.status === statusValue).reduce((sum, row) => sum + Number(row.amount || 0), 0);
   function renderDashboard() {
@@ -219,14 +232,13 @@
     if (event.target.closest("[data-close-detail]")) { $("[data-admin-detail]").close(); state.detailId = null; }
     if (event.target.closest("[data-close-action]") && !$("[data-admin-confirm]").disabled) $("[data-admin-action-dialog]").close();
     const alert = event.target.closest("[data-alert-kind]");
-    if (alert) { showView("records", alert.dataset.alertKind); $("[data-admin-filters]").elements.status.value = alert.dataset.alertStatus; loadRecords(); }
+    if (alert) showView("records", alert.dataset.alertKind, "", { filterStatus: alert.dataset.alertStatus });
     const chart = event.target.closest("[data-revenue-month]");
     if (chart) {
-      showView("records", "payments");
       const [year, month] = chart.dataset.revenueMonth.split("-").map(Number);
       const first = chart.dataset.revenueMonth + "-01", last = chart.dataset.revenueMonth + "-" + new Date(Date.UTC(year, month, 0)).getUTCDate();
-      state.period = { from: first > state.overview.period.from ? first : state.overview.period.from, to: last < state.overview.period.to ? last : state.overview.period.to };
-      loadRecords();
+      const period = { from: first > state.overview.period.from ? first : state.overview.period.from, to: last < state.overview.period.to ? last : state.overview.period.to };
+      showView("records", "payments", "", { period });
     }
   });
   $("[data-admin-action-dialog]").addEventListener("cancel", event => { if ($("[data-admin-confirm]").disabled) event.preventDefault(); });
@@ -267,7 +279,11 @@
   });
   $("[data-admin-logout]").addEventListener("click", async event => {
     const button = event.currentTarget; button.disabled = true;
-    try { await request("/api/auth/logout", { method: "POST" }); window.location.replace("/admin/login"); }
+    try {
+      await request("/api/auth/logout", { method: "POST" });
+      try { localStorage.setItem("intercon_portal_session_changed", String(Date.now())); } catch {}
+      window.location.replace("/admin/login");
+    }
     catch (error) { status("Logout failed. You are still signed in. " + error.message, true); button.disabled = false; }
   });
   const dates = $("[data-admin-dates]");
@@ -275,5 +291,5 @@
   dates.elements.to.value = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
   configureFilters();
   request("/api/admin/me").then(data => { state.user = data.user; $("[data-admin-identity]").textContent = data.user.email; }).catch(error => status(error.message, true));
-  loadOverview(); loadRecords();
+  loadOverview();
 })();

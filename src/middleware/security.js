@@ -6,7 +6,8 @@ const { RedisStore } = require("rate-limit-redis");
 const env = require("../config/env");
 const { getRedisClient, connectRedis } = require("../config/redis");
 const HttpError = require("../utils/httpError");
-const { verifyAuthToken } = require("../services/authToken.service");
+const { verifyPortalCookie } = require("../services/authToken.service");
+const { logRateLimit } = require("../services/rateLimitLog.service");
 
 function getAllowedOrigins() {
   const origins = new Set();
@@ -24,16 +25,11 @@ function hashKey(value) {
 
 function requestIdentity(req) {
   // Authentication attempts must share a bucket regardless of supplied credentials.
-  if (/^\/api\/(?:auth|v1\/pathology)(?:\/|$)/.test(req.originalUrl)) return `ip:${ipKeyGenerator(req.ip)}`;
-  const cookie = String(req.headers.cookie || "")
-    .split(";")
-    .map((part) => part.trim())
-    .find((part) => part.startsWith(`${env.authCookieName}=`));
-  if (cookie) {
-    try {
-      const payload = verifyAuthToken(decodeURIComponent(cookie.slice(cookie.indexOf("=") + 1)));
-      return `user:${hashKey(`${payload.tenantId}:${payload.sub}`)}`;
-    } catch { /* Invalid credentials never create a new rate-limit identity. */ }
+  const path = req.originalUrl.split("?")[0].toLowerCase();
+  const sessionRoute = /^\/api\/auth\/(?:me|session|logout)\/?$/.test(path);
+  if (!/^\/api\/(?:auth|v1\/pathology)(?:\/|$)/.test(path) || sessionRoute) {
+    const payload = verifyPortalCookie(req);
+    if (payload?.tenantId && payload?.sub) return `user:${hashKey(`${payload.tenantId}:${payload.sub}`)}`;
   }
   return `ip:${ipKeyGenerator(req.ip)}`;
 }
@@ -62,6 +58,11 @@ function limiter(prefix, options) {
     },
     keyGenerator: requestIdentity,
     store: createStore(prefix),
+    handler(req, res, _next, config) {
+      res.set("X-InterCon-Rate-Bucket", prefix);
+      logRateLimit(req, prefix, req.rateLimit);
+      res.status(config.statusCode).json(config.message);
+    },
     ...options
   });
 }
@@ -167,16 +168,11 @@ function securityMiddleware(app) {
   app.use("/api", limiter("general", {
     windowMs: env.rateLimitWindowMs,
     max: env.rateLimitMax,
-    skip: (req) => (
-      /^\/api\/webhooks(?:\/|$)/.test(req.originalUrl.split("?")[0])
-      || /^\/api\/health(?:\/|$)/.test(req.originalUrl.split("?")[0])
-      || /^\/api\/v1(?:\/|$)/.test(req.originalUrl.split("?")[0])
-      || /^\/api\/auth\/(?:login|signup)(?:\/|$)/.test(req.originalUrl.split("?")[0])
-      || (
-        req.method === "GET"
-        && /^\/api\/inbox(?:\/|$)/.test(req.originalUrl.split("?")[0])
-      )
-    )
+    skip: (req) => {
+      const path = req.originalUrl.split("?")[0];
+      return /^\/api\/(?:webhooks|health|v1|auth\/(?:login|signup))(?:\/|$)/i.test(path)
+        || (req.method === "GET" && /^\/api\/inbox(?:\/|$)/i.test(path));
+    }
   }));
 }
 

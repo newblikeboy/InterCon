@@ -7,10 +7,16 @@
   const status = document.querySelector("[data-recipient-delivery-status]");
   const variableContainer = document.querySelector("[data-recipient-delivery-variables]");
   const templateHint = document.querySelector("[data-recipient-template-hint]");
+  const temporaryFile = form.querySelector("[data-recipient-temporary-file]");
+  const temporaryId = form.querySelector("[data-recipient-temporary-id]");
+  const chooseTemporary = form.querySelector("[data-recipient-temporary-choose]");
   let templates = [], objectUrl, activeTemplateKey = "";
+  let temporaryPdf = null;
   const selected = () => templates.find(template => JSON.stringify([template.name, template.language]) === fields.templateChoice.value);
-  const selectedMedia = () => mediaState.assets.find(asset => asset.mediaId === fields.mediaId.value);
+  const selectedMedia = () => temporaryPdf?.mediaId === fields.mediaId.value ? temporaryPdf
+    : mediaState.assets.find(asset => asset.mediaId === fields.mediaId.value);
   const feedback = (text, error = false) => { status.textContent = text; status.classList.toggle("error", error); };
+  const matchesTemplate = asset => asset.purpose === fields.purpose.value && isCompatibleWhatsAppMedia(asset, selected()?.headerType);
   function preview() {
     const asset = selectedMedia();
     const file = asset ? { name: asset.title, size: asset.bytes, type: asset.mimeType } : fields.file.files[0];
@@ -25,8 +31,9 @@
   function renderLibraryFiles() {
     const previous = fields.mediaId.value;
     fields.mediaId.replaceChildren(new Option("Upload a new file instead", ""));
-    for (const asset of mediaState.assets.filter(asset => isUniqueMedia(asset)
-      && asset.purpose === fields.purpose.value && isCompatibleWhatsAppMedia(asset, selected()?.headerType))) {
+    const assets = mediaState.assets.filter(asset => isUniqueMedia(asset) && matchesTemplate(asset));
+    if (temporaryPdf && matchesTemplate(temporaryPdf)) assets.unshift(temporaryPdf);
+    for (const asset of assets) {
       fields.mediaId.add(new Option(`${asset.title} - ${asset.recipientContactId ? "Recipient assigned" : "Unassigned"}`, asset.mediaId));
     }
     fields.mediaId.value = [...fields.mediaId.options].some(option => option.value === previous) ? previous : "";
@@ -72,6 +79,7 @@
       }
     }
     const type = template?.headerType;
+    temporaryFile.hidden = type !== "document";
     fields.file.accept = type === "document" ? ".pdf,application/pdf" : type === "image" ? ".jpg,.jpeg,.png,image/jpeg,image/png"
       : type === "video" ? ".mp4,.3gp,video/mp4,video/3gpp" : ".pdf,.jpg,.jpeg,.png,.mp4,.3gp";
     templateHint.hidden = Boolean(template);
@@ -104,9 +112,40 @@
   form.addEventListener("input", preview);
   fields.file.addEventListener("change", attachmentChanged);
   fields.mediaId.addEventListener("change", attachmentChanged);
+  chooseTemporary.addEventListener("click", async () => {
+    const id = temporaryId.value.trim();
+    if (!id) { temporaryId.focus(); return; }
+    chooseTemporary.disabled = true;
+    feedback("Looking up PDF…");
+    try {
+      const params = new URLSearchParams({ temporary: "only", mediaId: id });
+      const { media } = await requestJson(`/api/media?${params}`);
+      if (panel.hidden || temporaryFile.hidden || temporaryId.value.trim() !== id) return;
+      const [asset] = media || [];
+      if (!asset || !matchesTemplate(asset)) {
+        throw new Error("This PDF is unavailable for the selected purpose or template.");
+      }
+      temporaryPdf = asset;
+      renderLibraryFiles();
+      fields.mediaId.value = asset.mediaId;
+      attachmentChanged();
+      temporaryFile.open = false;
+      feedback("Temporary PDF selected.");
+    } catch (error) {
+      feedback(error.message, true);
+    } finally {
+      chooseTemporary.disabled = false;
+    }
+  });
+  temporaryId.addEventListener("keydown", event => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    chooseTemporary.click();
+  });
   document.addEventListener("media-library-updated", renderLibraryFiles);
   form.addEventListener("submit", async event => {
     event.preventDefault();
+    if (chooseTemporary.disabled) return;
     const template = selected(), asset = selectedMedia(), file = asset ? null : fields.file.files[0];
     if (!template || (!file && !asset)) return feedback("Choose a media template and one file.", true);
     const limit = template.headerType === "image" ? 5 : template.headerType === "video" ? 16 : 50;
@@ -136,6 +175,9 @@
       await loadMediaLibrary(true);
       feedback(`${data.idempotent ? "Already queued" : "Queued"}. Message ID: ${data.messageId}`);
       form.reset(); variableContainer.replaceChildren();
+      temporaryPdf = null;
+      temporaryId.value = "";
+      temporaryFile.open = false;
       activeTemplateKey = "";
       document.querySelector("[data-recipient-reference-field]").hidden = true; fields.consentReference.required = false;
       document.querySelector("[data-recipient-terms-note]").hidden = true;

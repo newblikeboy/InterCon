@@ -143,13 +143,29 @@ async function detectMediaType(filePath) {
 async function listMedia(tenantId, query = {}) {
   const filter = { tenantId, ...cursorFilter(query.after) };
   if (["image", "video", "document"].includes(query.type)) filter.mediaType = query.type;
+  const temporaryPdf = { storageProvider: "meta", deliveryScope: "recipient", mediaType: "document" };
+  const temporary = query.temporary === "only";
+  if (temporary) {
+    Object.assign(filter, temporaryPdf);
+    if (query.mediaId !== undefined) {
+      if (typeof query.mediaId !== "string" || !query.mediaId || query.mediaId.length > 160) {
+        throw new HttpError(400, "Enter a valid media ID");
+      }
+      filter.mediaId = query.mediaId;
+    }
+  } else if (query.temporary === "exclude") {
+    filter.$nor = [temporaryPdf];
+  }
+  const limit = temporary ? pageSize(query.limit, 10, 10) : pageSize(query.limit, 200);
 
   const assets = await MediaAsset.find(filter)
     .sort({ _id: -1 })
-    .limit(pageSize(query.limit, 200))
+    .limit(limit + 1)
     .lean();
 
-  return assets.map(publicMedia);
+  const hasMore = assets.length > limit;
+  const media = (hasMore ? assets.slice(0, limit) : assets).map(publicMedia);
+  return { media, nextCursor: hasMore ? media.at(-1).id : null };
 }
 
 async function createMedia(tenantId, file, body = {}, actorId, apiKeyId) {

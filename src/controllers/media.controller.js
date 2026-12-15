@@ -2,8 +2,8 @@ const mediaService = require("../services/media.service");
 const asyncHandler = require("../utils/asyncHandler");
 
 const listMedia = asyncHandler(async (req, res) => {
-  const media = await mediaService.listMedia(req.tenantId, req.query);
-  res.json({ success: true, media, nextCursor: media.length === require("../utils/pagination").pageSize(req.query.limit, 200) ? media.at(-1).id : null });
+  const page = await mediaService.listMedia(req.tenantId, req.query);
+  res.json({ success: true, ...page });
 });
 
 const createMedia = asyncHandler(async (req, res) => {

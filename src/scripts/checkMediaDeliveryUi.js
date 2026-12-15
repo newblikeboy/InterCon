@@ -16,7 +16,7 @@ async function run() {
   browser = await chromium.launch({ headless: true });
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
   page.setDefaultTimeout(15000);
-  const errors = [], calls = [], uploads = []; let failOnce = true, mediaFails = false;
+  const errors = [], calls = [], uploads = [], mediaQueries = []; let failOnce = true, mediaFails = false;
   const libraryMedia = [{ mediaId: "shared-pdf", title: "Product catalogue", purpose: "general", deliveryScope: "shared", mediaType: "document", mimeType: "application/pdf", bytes: 1024, url: "/fixture.pdf", createdAt: "2026-10-29T00:00:00Z" }];
   page.on("pageerror", error => errors.push(error.message));
   await page.route("**/*", async route => {
@@ -34,6 +34,13 @@ async function run() {
         mediaType: mimeType.startsWith("image/") ? "image" : "document", mimeType, purpose: "general", bytes: 1024, url: "/fixture.pdf", createdAt: "2026-10-29T00:00:00Z" };
       libraryMedia.unshift(asset);
       return route.fulfill({ status: 201, json: { success: true, media: asset } });
+    }
+    if (route.request().method() === "DELETE" && url.pathname.startsWith("/api/media/")) {
+      const id = decodeURIComponent(url.pathname.split("/").at(-1));
+      const index = libraryMedia.findIndex(asset => asset.mediaId === id);
+      assert.ok(index >= 0);
+      libraryMedia.splice(index, 1);
+      return route.fulfill({ json: { success: true } });
     }
     if (url.pathname === "/api/messages/send-media") {
       const request = route.request(), body = request.postDataBuffer().toString("utf8"), key = request.headers()["idempotency-key"];
@@ -59,7 +66,18 @@ async function run() {
     if (url.pathname === "/api/contacts") data.contacts = contacts;
     if (url.pathname === "/api/media") {
       if (mediaFails) return route.fulfill({ status: 503, json: { message: "Sample library temporarily unavailable" } });
-      data.media = libraryMedia;
+      const temporary = asset => asset.storageProvider === "meta" && asset.mediaType === "document" && asset.deliveryScope === "recipient";
+      mediaQueries.push(url.search);
+      if (url.searchParams.get("temporary") === "only") {
+        const id = url.searchParams.get("mediaId");
+        const matching = libraryMedia.filter(asset => temporary(asset) && (!id || asset.mediaId === id));
+        const after = url.searchParams.get("after");
+        const start = after ? matching.findIndex(asset => asset.mediaId === after) + 1 : 0;
+        data.media = matching.slice(start, start + 10);
+        data.nextCursor = matching.length > start + 10 ? data.media.at(-1).mediaId : null;
+      } else {
+        data.media = libraryMedia.filter(asset => url.searchParams.get("temporary") !== "exclude" || !temporary(asset));
+      }
     }
     return route.fulfill({ status: 200, json: data });
   });
@@ -175,6 +193,11 @@ async function run() {
   await page.locator("[data-confirm-accept]").click();
   await page.waitForFunction(() => document.querySelector("[data-recipient-delivery-status]").textContent.includes("library-message-test"));
   assert.equal(uploads.length, 1, "Library sends must not upload again");
+  await form.locator('[name="templateChoice"]').selectOption(JSON.stringify(["file_document", "en"]));
+  await form.locator("[data-recipient-temporary-file] summary").click();
+  await form.locator("[data-recipient-temporary-id]").fill("library-1");
+  await form.locator("[data-recipient-temporary-choose]").click();
+  await page.waitForFunction(() => document.querySelector("[data-recipient-library-file]").value === "library-1");
   await page.locator("#send-whatsapp").getByText("Common Media", { exact: true }).click();
   assert.equal(await page.locator("[data-send-message-form]").isVisible(), true);
   await page.locator('[data-delivery-mode][value="shared"]').focus();
@@ -202,7 +225,7 @@ async function run() {
   assert.equal(await sampleSelect.locator('option[value="__upload_sample__"]').count(), 0, "Template creation only selects existing library media");
   assert.equal(await sampleSelect.locator('option[value="shared-pdf"]').count(), 0, "Opening the builder must refresh stale cached media");
   assert.equal(await page.locator('[data-template-upload-sample], [data-template-refresh-media]').count(), 0, "The picker must not add separate upload or refresh buttons");
-  assert.equal(await sampleSelect.locator('option[value="library-1"]').isDisabled(), true, "Assigned private files must be listed with an unavailable reason");
+  assert.equal(await sampleSelect.locator('option[value="library-1"]').count(), 0, "Assigned temporary PDFs stay out of the template sample picker");
   assert.equal(await sampleSelect.locator('option[value="private-report"]').isEnabled(), true, "An unassigned PDF must not be disabled just because its purpose is patient_report");
   await sampleSelect.selectOption("private-report");
   assert.equal(await sampleSelect.inputValue(), "private-report");
@@ -248,8 +271,54 @@ async function run() {
     await page.locator('[data-template-header-media-field]').scrollIntoViewIfNeeded();
     await page.screenshot({ path: path.join(os.tmpdir(), `intercon-template-media-${width}.png`), fullPage: true, animations: "disabled" });
   }
+  for (let i = 1; i <= 21; i++) {
+    libraryMedia.unshift({
+      mediaId: "temporary-" + i, title: "Temporary invoice " + i, purpose: "general", deliveryScope: "recipient",
+      recipientContactId: contacts[0]._id, storageProvider: "meta", mediaType: "document", mimeType: "application/pdf",
+      bytes: 1024, url: "/fixture.pdf", createdAt: "2026-10-29T00:00:00Z",
+      accessExpiresAt: new Date(Date.now() + (i === 1 ? -1 : 1) * 86400000).toISOString()
+    });
+  }
+  await page.evaluate(() => showPortalView("media-library"));
+  await library.locator('[data-media-category="temporary"]').click();
+  const grid = library.locator("[data-media-grid]");
+  const countVisible = () => grid.locator(".media-card").count();
+  const pageInfo = library.locator("[data-media-page]");
+  const next = library.locator("[data-media-next]");
+  const previous = library.locator("[data-media-previous]");
+  await grid.getByText("Temporary invoice 21", { exact: true }).waitFor();
+  assert.equal(await countVisible(), 10);
+  assert.equal(await previous.isDisabled(), true);
+  assert.equal(await library.locator("[data-media-filter]").isVisible(), false);
+  assert.ok(mediaQueries.includes("?temporary=only&limit=10"));
+  await next.click();
+  await grid.getByText("Temporary invoice 11", { exact: true }).waitFor();
+  assert.equal(await countVisible(), 10);
+  assert.equal(await pageInfo.textContent(), "Page 2");
+  await next.click();
+  await grid.getByText("Temporary invoice 1", { exact: true }).waitFor();
+  assert.equal(await countVisible(), 2);
+  assert.equal(await next.isDisabled(), true);
+  assert.equal(await grid.getByText("File expired", { exact: true }).count(), 1);
+  await grid.getByRole("button", { name: "Delete Temporary invoice 1", exact: true }).click();
+  await page.locator("[data-confirm-accept]").click();
+  await page.waitForFunction(() => !temporaryMediaState.loading && temporaryMediaState.assets.length === 1);
+  assert.equal(await countVisible(), 1);
+  assert.equal(await pageInfo.textContent(), "Page 3");
+  await previous.click();
+  await grid.getByText("Temporary invoice 11", { exact: true }).waitFor();
+  assert.equal(await countVisible(), 10);
+  await library.locator("[data-refresh-media]").click();
+  await grid.getByText("Temporary invoice 21", { exact: true }).waitFor();
+  await page.setViewportSize({ width: 320, height: 900 });
+  await assertLibraryFits();
+  await page.screenshot({ path: path.join(os.tmpdir(), "intercon-temporary-media-320.png"), fullPage: true });
+  await library.locator('[data-media-category="unique"]').click();
+  assert.equal(await grid.getByText(/Temporary invoice/).count(), 0);
+  assert.equal(await next.isVisible(), false);
+  assert.equal(await library.locator("[data-media-filter]").isVisible(), true);
   assert.deepEqual(errors, []);
-  console.log("Media library and template flows passed: header-type filtering across both library categories, separate Common/Unique delivery field, unavailable sample reasons, mode-specific send templates, library sends, responsive layouts, retry safety and draft preservation.");
+  console.log("Media library and template flows passed, including 10-PDF Temporary Files pages, lookup by Media ID, expired PDFs, mobile tabs, upload retry safety and draft preservation.");
 }
 run().catch(error => { console.error(error); process.exitCode = 1; }).finally(async () => {
   if (browser) await browser.close(); if (server) await new Promise(resolve => server.close(resolve));

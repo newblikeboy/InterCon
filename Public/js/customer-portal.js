@@ -217,6 +217,7 @@ const setupState = {
   plans: []
 };
 const mediaState = { assets: [], loaded: false, loading: false, category: "shared", loadPromise: null, loadError: "" };
+const temporaryMediaState = { assets: [], cursors: [null], page: 0, loading: false, error: "" };
 const sendRecipientState = {
   contactIds: new Set(),
   groupIds: new Set(),
@@ -4606,14 +4607,55 @@ function isUniqueMedia(asset) {
 }
 
 function setMediaCategory(category) {
-  mediaState.category = category === "unique" ? "unique" : "shared";
+  if (mediaState.category === category) return;
+  mediaState.category = category;
+  setMediaStatus("");
+  loadCurrentMediaView();
+}
+
+function loadCurrentMediaView(fresh = false) {
+  if (mediaState.category === "temporary") return loadTemporaryFiles();
   renderMediaLibrary();
+  return loadMediaLibrary(fresh);
+}
+
+async function loadTemporaryFiles(page = 0) {
+  const state = temporaryMediaState;
+  if (state.loading || page < 0 || (page > 0 && !state.cursors[page])) return;
+  state.loading = true;
+  state.error = "";
+  setMediaStatus("");
+  renderMediaLibrary();
+  try {
+    const params = new URLSearchParams({ temporary: "only", limit: "10" });
+    if (state.cursors[page]) params.set("after", state.cursors[page]);
+    const data = await requestJson(`/api/media?${params}`);
+    state.assets = data.media || [];
+    state.page = page;
+    state.cursors.length = page + 1;
+    if (data.nextCursor) state.cursors.push(data.nextCursor);
+  } catch (error) {
+    state.error = error.name === "AbortError" ? "Files changed. Refresh to try again." : error.message;
+    if (mediaState.category === "temporary") setMediaStatus(state.error, true);
+  } finally {
+    state.loading = false;
+    if (mediaState.category === "temporary") renderMediaLibrary();
+  }
 }
 
 function renderMediaLibrary() {
   if (!mediaGrid) return;
   const filter = mediaFilter?.value || "all";
   const unique = mediaState.category === "unique";
+  const temporary = mediaState.category === "temporary";
+  const state = temporaryMediaState;
+  if (mediaFilter) mediaFilter.hidden = temporary;
+  mediaGrid.setAttribute("aria-busy", String(temporary ? state.loading : mediaState.loading));
+  const pagination = document.querySelector("[data-media-pagination]");
+  pagination.hidden = !temporary || (!state.page && !state.cursors[state.page + 1]);
+  pagination.querySelector("[data-media-previous]").disabled = state.loading || !state.page;
+  pagination.querySelector("[data-media-next]").disabled = state.loading || !state.cursors[state.page + 1];
+  pagination.querySelector("[data-media-page]").textContent = `Page ${state.page + 1}`;
   document.querySelectorAll("[data-media-category]").forEach(button => {
     const active = button.dataset.mediaCategory === mediaState.category;
     button.classList.toggle("is-active", active);
@@ -4623,9 +4665,18 @@ function renderMediaLibrary() {
     count.textContent = mediaState.assets.filter(asset => isUniqueMedia(asset) === (count.dataset.mediaCount === "unique")).length;
   });
   const hint = document.querySelector("[data-media-category-hint]");
-  if (hint) hint.textContent = unique ? "Individual files. Choose the recipient in Send WhatsApp when you are ready." : "Reusable photos, videos and PDFs for your messages and templates.";
-  const categoryAssets = mediaState.assets.filter(asset => isUniqueMedia(asset) === unique);
-  const assets = categoryAssets.filter(asset => filter === "all" || asset.mediaType === filter);
+  if (hint) hint.textContent = temporary ? "Recipient-assigned PDFs, newest first." : unique
+    ? "Individual files. Choose the recipient in Send WhatsApp when you are ready."
+    : "Reusable photos, videos and PDFs for your messages and templates.";
+  const categoryAssets = temporary ? state.assets : mediaState.assets.filter(asset => isUniqueMedia(asset) === unique);
+  const assets = temporary ? categoryAssets : categoryAssets.filter(asset => filter === "all" || asset.mediaType === filter);
+
+  if (temporary && !assets.length) {
+    const label = state.loading ? "Loading temporary PDFs…" : state.error ? "Temporary PDFs could not be loaded"
+      : state.page ? "No more temporary PDFs" : "No temporary PDFs yet";
+    mediaGrid.innerHTML = `<div class="media-library-empty">${label}</div>`;
+    return;
+  }
 
   if (!assets.length) {
     mediaGrid.innerHTML = `
@@ -4685,27 +4736,29 @@ function loadMediaLibrary(force = false) {
   if (!mediaGrid || (mediaState.loaded && !force)) return Promise.resolve();
   mediaState.loading = true;
   mediaState.loadError = "";
-  if (!mediaState.loaded) mediaGrid.innerHTML = `<div class="media-library-empty">Loading media...</div>`;
-  setMediaStatus("");
+  if (mediaState.category !== "temporary") {
+    if (!mediaState.loaded) mediaGrid.innerHTML = `<div class="media-library-empty">Loading media...</div>`;
+    setMediaStatus("");
+  }
   updateTemplateHeaderControls();
 
   mediaState.loadPromise = (async () => {
   try {
-    const data = await requestAllPages("/api/media", "media");
+    const data = await requestAllPages("/api/media?temporary=exclude", "media");
     mediaState.assets = data.media || [];
     mediaState.loaded = true;
     renderMediaLibrary();
     renderSendMediaOptions();
-    updateTemplateHeaderControls();
     document.dispatchEvent(new Event("media-library-updated"));
   } catch (error) {
     mediaState.loadError = error.message;
-    setMediaStatus(error.message, true);
-    if (!mediaState.loaded) {
-      mediaGrid.innerHTML = `<div class="media-library-empty">Media could not be loaded.</div>`;
+    if (mediaState.category !== "temporary") {
+      setMediaStatus(error.message, true);
+      if (!mediaState.loaded) mediaGrid.innerHTML = `<div class="media-library-empty">Media could not be loaded.</div>`;
     }
   } finally {
     mediaState.loading = false;
+    if (mediaState.category !== "temporary") mediaGrid.setAttribute("aria-busy", "false");
     updateTemplateHeaderControls();
   }
   })();
@@ -4734,7 +4787,7 @@ document.querySelectorAll("[data-media-category]").forEach(button => button.addE
 function openMediaModal() {
   if (!mediaModal) return;
   mediaUploadForm?.reset();
-  if (mediaUploadForm) mediaUploadForm.elements.deliveryScope.value = mediaState.category;
+  if (mediaUploadForm) mediaUploadForm.elements.deliveryScope.value = mediaState.category === "shared" ? "shared" : "unique";
   syncReportFields();
   if (mediaFileLabel) mediaFileLabel.textContent = "Choose a photo, video, or PDF";
   setMediaUploadStatus("");
@@ -4800,6 +4853,11 @@ async function deleteMediaAsset(mediaId, title) {
 
   await requestJson(`/api/media/${encodeURIComponent(mediaId)}`, { method: "DELETE" });
   mediaState.assets = mediaState.assets.filter((asset) => asset.mediaId !== mediaId);
+  const state = temporaryMediaState;
+  if (state.assets.some(asset => asset.mediaId === mediaId)) {
+    state.assets = state.assets.filter(asset => asset.mediaId !== mediaId);
+    if (mediaState.category === "temporary") await loadTemporaryFiles(state.assets.length ? state.page : Math.max(0, state.page - 1));
+  }
   renderMediaLibrary();
   renderSendMediaOptions();
   updateTemplateHeaderControls();
@@ -4809,7 +4867,9 @@ async function deleteMediaAsset(mediaId, title) {
 
 openMediaModalButton?.addEventListener("click", openMediaModal);
 closeMediaModalButtons.forEach((button) => button.addEventListener("click", closeMediaModal));
-refreshMediaButton?.addEventListener("click", () => loadMediaLibrary(true));
+refreshMediaButton?.addEventListener("click", () => loadCurrentMediaView(true));
+document.querySelector("[data-media-previous]")?.addEventListener("click", () => loadTemporaryFiles(temporaryMediaState.page - 1));
+document.querySelector("[data-media-next]")?.addEventListener("click", () => loadTemporaryFiles(temporaryMediaState.page + 1));
 mediaFilter?.addEventListener("change", renderMediaLibrary);
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && mediaModal && !mediaModal.hidden) closeMediaModal();
@@ -5627,7 +5687,7 @@ function startInboxRealtime() {
 function onPortalViewShown(viewId) {
   if (["blacklist", "optout"].includes(viewId)) loadSuppressionList(viewId === "blacklist" ? "blocked" : "opted_out", false);
   if (viewId === "inbox") scheduleInboxRefresh(true);
-  if (viewId === "media-library") loadMediaLibrary();
+  if (viewId === "media-library") loadCurrentMediaView();
   if (viewId === "send-whatsapp") {
     Promise.all([
       loadContacts(),

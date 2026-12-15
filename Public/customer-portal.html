@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>InterCon Customer Portal</title>
   <meta name="description" content="InterCon customer portal for connecting WhatsApp Business, managing contacts, creating templates, sending messages, and checking billing readiness.">
-  <link rel="stylesheet" href="style/customer-portal.css?v=20261030-integration">
+  <link rel="stylesheet" href="style/customer-portal.css?v=20261216-temporary-media">
 </head>
 <body class="portal-body console-body">
   <div class="portal-shell console-shell">
@@ -562,6 +562,11 @@ Hi
               </section>
               <section class="recipient-file-section">
                 <label>Unique file from Media Library<select name="mediaId" data-recipient-library-file><option value="">Upload a new file instead</option></select></label>
+                <details data-recipient-temporary-file hidden>
+                  <summary>Use a temporary PDF by Media ID</summary>
+                  <label>Media ID<input type="text" maxlength="160" data-recipient-temporary-id autocomplete="off" placeholder="Copy from Temporary Files"></label>
+                  <button class="btn btn-outline btn-small" type="button" data-recipient-temporary-choose>Use PDF</button>
+                </details>
                 <label data-recipient-upload-field>Attachment<input name="file" type="file" required accept=".pdf,.jpg,.jpeg,.png,.mp4,.3gp,application/pdf,image/jpeg,image/png,video/mp4,video/3gpp"><small data-recipient-file-hint>PDF 50 MB · JPG/PNG 5 MB · MP4/3GP 16 MB</small></label>
                 <label data-recipient-reference-field hidden>Permission reference<input name="consentReference" maxlength="240" placeholder="Consent or authorisation reference"></label>
                 <p class="delivery-field-hint" data-recipient-terms-note hidden>Patient reports require accepted <a href="/privacy-center">Data Processing Terms</a>.</p>
@@ -1110,10 +1115,16 @@ file: (PDF, JPG/PNG or MP4/3GP)</code></pre>
           <div class="media-scope-tabs" role="group" aria-label="Media category">
             <button type="button" class="is-active" data-media-category="shared" aria-pressed="true">Common Media <span data-media-count="shared">0</span></button>
             <button type="button" data-media-category="unique" aria-pressed="false">Unique Media <span data-media-count="unique">0</span></button>
+            <button type="button" data-media-category="temporary" aria-pressed="false">Temporary Files</button>
           </div>
           <p data-media-category-hint>Reusable photos, videos and PDFs for your messages and templates.</p>
         </div>
         <p class="contact-message" data-media-status></p>
+        <nav class="media-pagination" data-media-pagination aria-label="Temporary file pages" hidden>
+          <button class="btn btn-outline btn-small" type="button" data-media-previous>Previous</button>
+          <span role="status" data-media-page></span>
+          <button class="btn btn-outline btn-small" type="button" data-media-next>Next</button>
+        </nav>
         <div class="media-library-grid" data-media-grid>
           <div class="media-library-empty">Loading media...</div>
         </div>
@@ -1598,8 +1609,8 @@ file: (PDF, JPG/PNG or MP4/3GP)</code></pre>
 
   <script src="vendor/xlsx.full.min.js?v=20260906"></script>
   <script src="js/portal-api.js?v=20261216"></script>
-  <script src="js/customer-portal.js?v=20261216"></script>
-  <script src="js/recipient-delivery.js?v=20261216"></script>
+  <script src="js/customer-portal.js?v=20261216-temporary-media"></script>
+  <script src="js/recipient-delivery.js?v=20261216-temporary-media"></script>
   <script src="/js/dialog-accessibility.js?v=20260906" defer></script>
 </body>
 </html>

@@ -75,6 +75,43 @@ function sendLibrary(mediaId, to = phone, idempotency = "library-send-0001", ext
     .send({ to, mediaId, templateName: "file_document", language: "en", permissionConfirmed: true, variables: ["Customer"], ...extra });
 }
 
+test("temporary history reads 10 assigned Meta PDFs per page and keeps other library media separate", async () => {
+  const addMedia = overrides => Media.create({
+    tenantId: tenant._id, title: "Synthetic PDF", mediaType: "document", mimeType: "application/pdf",
+    deliveryScope: "recipient", storageProvider: "meta", recipientContactId: contact._id,
+    cloudinaryPublicId: "fixture:" + require("node:crypto").randomUUID(), ...overrides
+  });
+  const temporary = [];
+  for (let i = 0; i < 23; i++) {
+    temporary.push(await addMedia({ accessExpiresAt: new Date(Date.now() + (i === 0 ? -1 : 1) * 86400000) }));
+  }
+  const unassigned = await addMedia({ deliveryScope: "unique", recipientContactId: null });
+  const otherType = await addMedia({ mediaType: "image", mimeType: "image/png" });
+  const legacy = await addMedia({ storageProvider: "cloudinary", secureUrl: "https://example.test/legacy.pdf" });
+  const otherWorkspace = await addMedia({ tenantId: new mongoose.Types.ObjectId() });
+  const list = query => request(app).get("/api/media").query(query).set("Authorization", `Bearer ${signAuthToken(owner)}`).expect(200);
+
+  const first = (await list({ temporary: "only", limit: 100 })).body;
+  assert.equal(first.media.length, 10);
+  assert.ok(first.nextCursor);
+  const second = (await list({ temporary: "only", after: first.nextCursor })).body;
+  assert.equal(second.media.length, 10);
+  const last = (await list({ temporary: "only", after: second.nextCursor })).body;
+  assert.equal(last.media.length, 3);
+  assert.equal(last.nextCursor, null);
+  assert.deepEqual([...first.media, ...second.media, ...last.media].map(asset => asset.mediaId),
+    temporary.slice().reverse().map(asset => asset.mediaId));
+  assert.equal(last.media.at(-1).accessExpiresAt, temporary[0].accessExpiresAt.toISOString());
+
+  const ordinary = (await list({ temporary: "exclude" })).body;
+  assert.deepEqual(ordinary.media.map(asset => asset.mediaId), [legacy.mediaId, otherType.mediaId, unassigned.mediaId]);
+  assert.equal((await list({})).body.media.length, 26);
+  assert.equal((await list({ temporary: "only", mediaId: otherWorkspace.mediaId })).body.media.length, 0);
+  const lookup = (await list({ temporary: "only", mediaId: temporary[0].mediaId })).body;
+  assert.deepEqual(lookup.media.map(asset => asset.mediaId), [temporary[0].mediaId]);
+  assert.equal(lookup.nextCursor, null);
+});
+
 test("unique library uploads remain unassigned until sending; common media stays reusable", async t => {
   const upload = mockUpload(t);
   const unique = await libraryUpload();

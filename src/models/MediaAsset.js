@@ -93,6 +93,7 @@ const mediaAssetSchema = new mongoose.Schema(
 );
 
 mediaAssetSchema.index({ tenantId: 1, createdAt: -1 });
+mediaAssetSchema.index({ tenantId: 1, storageProvider: 1, deliveryScope: 1, mediaType: 1, _id: -1 });
 mediaAssetSchema.plugin(require("./plugins/privateFields"), {
   namespace: "MediaAsset", fields: {
     title: { max: 140 }, description: { max: 500 }, originalName: { max: 255 }, consentReference: { max: 240 }

@@ -297,10 +297,11 @@ async function reconcileOrder(order) {
   return null;
 }
 
-async function reconcilePendingOrders() {
+async function reconcilePendingOrders(isStopping = () => false) {
   const orders = await BillingOrder.find({ status: "pending", $or: [{ checkedAt: { $exists: false } }, { checkedAt: { $lt: new Date(Date.now() - 60000) } }] })
     .sort({ checkedAt: 1, createdAt: 1 }).limit(25);
   for (const order of orders) {
+    if (isStopping()) return;
     await BillingOrder.updateOne({ _id: order._id }, { $set: { checkedAt: new Date() } });
     try { await reconcileOrder(order); } catch (error) { console.error("Payment reconciliation failed", String(order._id), error.message); }
   }

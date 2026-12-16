@@ -1,7 +1,7 @@
 const mongoose = require("mongoose");
 const env = require("./env");
 
-async function connectDatabase() {
+async function connectDatabase({ maxPoolSize = 20, minPoolSize = env.nodeEnv === "production" ? 2 : 0 } = {}) {
   if (!env.mongoUri) {
     console.warn("MONGODB_URI is not set. Server will start without database connection.");
     return null;
@@ -12,8 +12,8 @@ async function connectDatabase() {
   try {
     const connection = await mongoose.connect(env.mongoUri, {
       autoIndex: false,
-      maxPoolSize: 20,
-      minPoolSize: env.nodeEnv === "production" ? 2 : 0,
+      maxPoolSize,
+      minPoolSize,
       maxIdleTimeMS: 30000,
       serverSelectionTimeoutMS: 10000
     });
@@ -24,7 +24,7 @@ async function connectDatabase() {
     console.log("Critical MongoDB indexes verified");
     return connection;
   } catch (error) {
-    console.error("MongoDB connection failed:", error.message);
+    console.error("MongoDB connection failed", { name: error.name, code: error.code });
     throw error;
   }
 }

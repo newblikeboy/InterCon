@@ -1,52 +1,27 @@
-const os = require("os");
+const os = require("node:os");
 const mongoose = require("mongoose");
 const { connectDatabase } = require("../config/database");
 const { connectRedis, closeRedis } = require("../config/redis");
 const { assertProductionEnvironment } = require("../config/validate");
 const env = require("../config/env");
 const messageService = require("../services/message.service");
+const { runWorker, log } = require("./runWorker");
 
 const workerId = `message-worker-${os.hostname()}-${process.pid}`;
-let stopping = false;
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function runWorker() {
-  assertProductionEnvironment();
-  await Promise.all([connectDatabase(), connectRedis()]);
-  console.log(`${workerId} started. Poll=${env.messageWorkerPollMs}ms, MPS=${env.whatsappDefaultMps}, dailyUniqueLimit=${env.whatsappDailyUniqueLimit}`);
-
-  while (!stopping) {
-    try {
-      const result = await messageService.processNextQueuedMessage(workerId);
-
-      if (!result) {
-        await sleep(env.messageWorkerPollMs);
-        continue;
-      }
-
-      if (result.action !== "scheduled") {
-        console.log(`${workerId} ${result.action} message ${result.messageId}`);
-      }
-    } catch (error) {
-      console.error(`${workerId} loop error:`, error);
-      await sleep(Math.max(env.messageWorkerPollMs, 1000));
+void runWorker({
+  name: "message",
+  pollMs: env.messageWorkerPollMs,
+  start(signal) {
+    assertProductionEnvironment();
+    return Promise.all([connectDatabase({ maxPoolSize: 5, minPoolSize: 0 }), connectRedis({ signal })]);
+  },
+  async poll(isStopping) {
+    const result = await messageService.processNextQueuedMessage(workerId, isStopping);
+    if (result && result.action !== "scheduled") {
+      log("message_worker.result", { action: result.action, messageId: String(result.messageId) });
     }
-  }
-  await Promise.allSettled([mongoose.disconnect(), closeRedis()]);
-}
-
-function shutdown(signal) {
-  console.log(`${signal} received. Stopping ${workerId}.`);
-  stopping = true;
-}
-
-process.on("SIGINT", () => shutdown("SIGINT"));
-process.on("SIGTERM", () => shutdown("SIGTERM"));
-
-runWorker().catch((error) => {
-  console.error("Failed to start message queue worker:", error);
-  process.exit(1);
+    return Boolean(result);
+  },
+  resources: { mongo: () => mongoose.disconnect(), redis: closeRedis }
 });

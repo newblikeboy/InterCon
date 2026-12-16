@@ -388,7 +388,7 @@ async function storeConversationMessage(tenantId, customerPhone, contact, profil
   } finally { await session.endSession(); }
 }
 
-async function processInboundMessages(tenantId, value = {}, wabaId, phoneNumberId) {
+async function processInboundMessages(tenantId, value = {}, wabaId, phoneNumberId, isStopping) {
   const messages = Array.isArray(value.messages) ? value.messages : [];
   if (!messages.length) return;
 
@@ -440,7 +440,7 @@ async function processInboundMessages(tenantId, value = {}, wabaId, phoneNumberI
         inboundMessageId: inboxMessage._id,
         receivedAt: sentAt,
         text: summary.text
-      });
+      }, isStopping);
     } catch (error) {
       console.error("Chatbot automation failed:", error.message);
     }
@@ -550,7 +550,7 @@ async function processPhoneNameUpdate(tenantId, value = {}) {
   );
 }
 
-async function processStoredEvent(event) {
+async function processStoredEvent(event, isStopping) {
   const entry = { id: event.wabaId };
   const change = event.payload;
   const { tenant, wabaId, phoneNumberId } = await resolveTenant(entry, change);
@@ -569,7 +569,7 @@ async function processStoredEvent(event) {
     await processMessageStatuses(tenant._id, change.value.statuses);
   }
   if (tenant && change.value?.messages?.length) {
-    await processInboundMessages(tenant._id, change.value, wabaId, phoneNumberId);
+    await processInboundMessages(tenant._id, change.value, wabaId, phoneNumberId, isStopping);
   }
   if (tenant && change.value?.message_echoes?.length) {
     await processMessageEchoes(tenant._id, change.value, wabaId, phoneNumberId);
@@ -642,13 +642,14 @@ async function claimNextWebhookEvent(workerId) {
   ).lean();
 }
 
-async function processNextWebhookEvent(workerId) {
+async function processNextWebhookEvent(workerId, isStopping = () => false) {
+  if (isStopping()) return null;
   const event = await claimNextWebhookEvent(workerId);
   if (!event) return null;
 
   const attempts = Number(event.attempts || 0) + 1;
   try {
-    await processStoredEvent(event);
+    await processStoredEvent(event, isStopping);
     await WebhookEvent.updateOne(
       { _id: event._id, lockedBy: workerId },
       {

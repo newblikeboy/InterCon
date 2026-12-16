@@ -1,130 +1,164 @@
-const { execFile } = require("child_process");
-const { promisify } = require("util");
-const mongoose = require("mongoose");
-const { connectDatabase } = require("../config/database");
-const Message = require("../models/Message");
+const path = require("node:path");
+const { setTimeout: sleep } = require("node:timers/promises");
+const { createRequire } = require("node:module");
+const env = require("../config/env");
+const { runWorker, positiveInt, safeError, log } = require("../workers/runWorker");
+const { createPm2Control } = require("./pm2WorkerControl");
 
-const execFileAsync = promisify(execFile);
-
-const processName = process.env.MESSAGE_WORKER_PM2_NAME || "intercon-worker";
-const minWorkers = positiveInt(process.env.MESSAGE_AUTOSCALE_MIN_WORKERS, 2);
-const maxWorkers = Math.max(minWorkers, positiveInt(process.env.MESSAGE_AUTOSCALE_MAX_WORKERS, 50));
-const messagesPerWorker = positiveInt(process.env.MESSAGE_AUTOSCALE_MESSAGES_PER_WORKER, 100);
-const workersPerActivePhone = positiveInt(process.env.MESSAGE_AUTOSCALE_WORKERS_PER_ACTIVE_PHONE, 1);
-const checkIntervalMs = positiveInt(process.env.MESSAGE_AUTOSCALE_INTERVAL_MS, 60 * 1000);
-const scaleDownIdleMs = positiveInt(process.env.MESSAGE_AUTOSCALE_DOWN_IDLE_MS, 5 * 60 * 1000);
-
-let lastBusyAt = Date.now();
-let stopping = false;
-
-function positiveInt(value, fallback) {
-  const parsed = Number(value);
-  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
-}
-
-function clamp(value, min, max) {
-  return Math.max(min, Math.min(max, value));
-}
-
-async function getQueueStats() {
-  const now = new Date();
-  const readyFilter = {
-    status: { $in: ["queued", "scheduled"] },
-    nextAttemptAt: { $lte: now }
-  };
-  const processingFilter = { status: "processing" };
-
-  const [readyCount, processingCount, activePhoneIds] = await Promise.all([
-    Message.countDocuments(readyFilter),
-    Message.countDocuments(processingFilter),
-    Message.distinct("phoneNumberId", {
-      $or: [readyFilter, processingFilter],
-      phoneNumberId: { $type: "string", $gt: "" }
-    })
-  ]);
-
+function settings() {
+  const minWorkers = positiveInt(process.env.MESSAGE_AUTOSCALE_MIN_WORKERS, 2);
   return {
-    readyCount,
-    processingCount,
-    backlogCount: readyCount + processingCount,
-    activePhoneCount: activePhoneIds.length
+    name: process.env.MESSAGE_WORKER_PM2_NAME || "intercon-worker",
+    minWorkers,
+    maxWorkers: Math.max(minWorkers, positiveInt(process.env.MESSAGE_AUTOSCALE_MAX_WORKERS, 50)),
+    messagesPerWorker: positiveInt(process.env.MESSAGE_AUTOSCALE_MESSAGES_PER_WORKER, 100),
+    workersPerActivePhone: positiveInt(process.env.MESSAGE_AUTOSCALE_WORKERS_PER_ACTIVE_PHONE, 1),
+    intervalMs: positiveInt(process.env.MESSAGE_AUTOSCALE_INTERVAL_MS, 60000),
+    idleMs: positiveInt(process.env.MESSAGE_AUTOSCALE_DOWN_IDLE_MS, 300000),
+    operationMs: positiveInt(process.env.MESSAGE_AUTOSCALE_PM2_TIMEOUT_MS, 75000),
+    verifyMs: 8000,
+    killMs: 60000
   };
 }
 
-function desiredWorkersFor(stats) {
-  if (stats.backlogCount <= 0) return minWorkers;
-
-  lastBusyAt = Date.now();
-  const byBacklog = Math.ceil(stats.backlogCount / messagesPerWorker);
-  const byPhones = Math.max(1, stats.activePhoneCount * workersPerActivePhone);
-  return clamp(Math.max(byBacklog, byPhones, minWorkers), minWorkers, maxWorkers);
+async function getQueueStats(messages) {
+  const processing = { $eq: ["$status", "processing"] };
+  const [stats] = await messages.aggregate([
+    { $match: { $or: [
+      { status: { $in: ["queued", "scheduled"] }, nextAttemptAt: { $lte: new Date() } },
+      { status: "processing" }
+    ] } },
+    { $group: { _id: "$phoneNumberId",
+      readyCount: { $sum: { $cond: [processing, 0, 1] } },
+      processingCount: { $sum: { $cond: [processing, 1, 0] } }
+    } },
+    { $group: { _id: null, readyCount: { $sum: "$readyCount" }, processingCount: { $sum: "$processingCount" },
+      activePhoneCount: { $sum: { $cond: [{ $and: [
+        { $eq: [{ $type: "$_id" }, "string"] }, { $ne: ["$_id", ""] }
+      ] }, 1, 0] } }
+    } }
+  ], { maxTimeMS: 5000 }).toArray();
+  return stats || { readyCount: 0, processingCount: 0, activePhoneCount: 0 };
 }
 
-function applyIdleScaleDown(desired) {
-  if (desired > minWorkers) return desired;
-  if (Date.now() - lastBusyAt < scaleDownIdleMs) return null;
-  return minWorkers;
+function workerSnapshot(rows, name) {
+  const registered = rows.filter(row => row.name === name);
+  const healthy = registered.filter(row => row.pm2_env?.status === "online" && row.pid > 0);
+  const inactive = registered.filter(row => ["stopped", "errored"].includes(row.pm2_env?.status));
+  return { registered, healthy, inactive, transitioning: registered.length - healthy.length - inactive.length,
+    cluster: registered.every(row => row.pm2_env?.exec_mode === "cluster_mode") };
 }
 
-async function getCurrentWorkerCount() {
-  const { stdout } = await execFileAsync("pm2", ["jlist"], { timeout: 10 * 1000 });
-  const processes = JSON.parse(stdout);
-  return processes.filter((processInfo) => (
-    processInfo.name === processName
-    && processInfo.pm2_env?.status !== "stopped"
-    && processInfo.pm2_env?.status !== "errored"
-  )).length;
-}
-
-async function scaleWorkers(target) {
-  await execFileAsync("pm2", ["scale", processName, String(target)], { timeout: 30 * 1000 });
-}
-
-async function tick() {
-  const stats = await getQueueStats();
-  const desired = applyIdleScaleDown(desiredWorkersFor(stats));
-  if (!desired) {
-    console.log(`[autoscale] backlog=${stats.backlogCount} ready=${stats.readyCount} processing=${stats.processingCount} activePhones=${stats.activePhoneCount} holding before scale down`);
-    return;
-  }
-
-  const current = await getCurrentWorkerCount();
-  if (current === desired) {
-    console.log(`[autoscale] workers=${current} backlog=${stats.backlogCount} ready=${stats.readyCount} processing=${stats.processingCount} activePhones=${stats.activePhoneCount}`);
-    return;
-  }
-
-  await scaleWorkers(desired);
-  console.log(`[autoscale] scaled ${processName} ${current} -> ${desired}; backlog=${stats.backlogCount} ready=${stats.readyCount} processing=${stats.processingCount} activePhones=${stats.activePhoneCount}`);
-}
-
-function shutdown(signal) {
-  console.log(`${signal} received. Stopping message worker autoscaler.`);
-  stopping = true;
-}
-
-async function main() {
-  await connectDatabase();
-  console.log(`[autoscale] started for ${processName}; min=${minWorkers}, max=${maxWorkers}, messagesPerWorker=${messagesPerWorker}, intervalMs=${checkIntervalMs}`);
-
-  while (!stopping) {
-    try {
-      await tick();
-    } catch (error) {
-      console.error("[autoscale] tick failed:", error.message);
-    }
-    await new Promise((resolve) => setTimeout(resolve, checkIntervalMs));
-  }
-}
-
-process.on("SIGINT", () => shutdown("SIGINT"));
-process.on("SIGTERM", () => shutdown("SIGTERM"));
-
-main()
-  .catch((error) => {
-    console.error("Message worker autoscaler failed:", error);
-    process.exitCode = 1;
-  })
-  .finally(async () => {
-    if (stopping) await mongoose.disconnect().catch(() => null);
+function createAutoscaler({ config, pm2, readStats, clock = Date.now, wait = sleep, report = log }) {
+  let lastBusy = clock(), nextChangeAt = 0, pendingUntil = 0, inFlight;
+  const inspect = async () => workerSnapshot(await pm2.list(), config.name);
+  const summary = workers => ({
+    healthy: workers.healthy.length, registered: workers.registered.length,
+    inactive: workers.inactive.length, transitioning: workers.transitioning
   });
+  const decision = (event, fields) => report(event, { worker: config.name, ...fields });
+
+  async function change(args, desired, workers, isStopping) {
+    const startedAt = clock();
+    const timeout = Math.max(config.operationMs, config.killMs + 15000,
+      ...workers.registered.map(row => (Number(row.pm2_env?.kill_timeout) || 0) + 15000));
+    let commandError, actual;
+    try {
+      await pm2.operate(args, timeout);
+    } catch (error) {
+      commandError = error;
+    }
+    nextChangeAt = clock() + config.intervalMs;
+    const verifyUntil = clock() + config.verifyMs;
+    do {
+      try { actual = await inspect(); } catch { actual = null; }
+      if (actual?.healthy.length === desired && actual.transitioning === 0) break;
+      if (isStopping() || clock() >= verifyUntil) break;
+      await wait(500);
+    } while (true);
+    const reached = actual?.healthy.length === desired && actual.transitioning === 0;
+    const timedOut = commandError?.killed || commandError?.code === "ETIMEDOUT";
+    pendingUntil = reached ? 0 : Math.max(nextChangeAt, timedOut ? clock() + timeout : 0);
+    decision(reached ? "autoscale.scaled" : "autoscale.target_pending", {
+      operation: args[0], desired, actual: actual?.healthy.length ?? null,
+      ...(actual && summary(actual)), durationMs: clock() - startedAt,
+      ...(commandError && { command: timedOut ? "timeout" : "error",
+        ...safeError(commandError) })
+    });
+  }
+
+  async function evaluate(isStopping) {
+    const workers = await inspect();
+    let stats;
+    try { stats = await readStats(); }
+    catch (error) {
+      lastBusy = clock();
+      decision("autoscale.queue_unavailable", safeError(error));
+    }
+    if (isStopping()) return;
+
+    const current = workers.healthy.length;
+    const backlog = stats ? stats.readyCount + stats.processingCount : 0;
+    if (backlog) lastBusy = clock();
+    const desired = Math.min(config.maxWorkers, Math.max(config.minWorkers,
+      Math.ceil(backlog / config.messagesPerWorker), (stats?.activePhoneCount || 0) * config.workersPerActivePhone));
+    decision("autoscale.snapshot", { desired, ...summary(workers), ...(stats && {
+      ready: stats.readyCount, processing: stats.processingCount, activePhones: stats.activePhoneCount
+    }) });
+    if (workers.transitioning || !workers.cluster || current === desired) return;
+    if (clock() < pendingUntil || (current >= config.minWorkers && clock() < nextChangeAt)) return;
+    if (current > desired && (!stats || backlog || clock() - lastBusy < config.idleMs)) return;
+
+    if (current < desired) {
+      if (!workers.registered.length) {
+        // A deleted application has no PM2 entry to scale or restart.
+        const count = config.minWorkers;
+        return change(["start", path.resolve("src/workers/messageQueue.worker.js"), "--name", config.name,
+          "-i", String(count), "--kill-timeout", String(config.killMs), "--wait-ready", "--listen-timeout", "30000"],
+        count, workers, isStopping);
+      }
+      if (workers.inactive.length) {
+        return change(["restart", String(workers.inactive[0].pm_id)], current + 1, workers, isStopping);
+      }
+      return change(["scale", config.name, String(desired)], desired, workers, isStopping);
+    }
+
+    // Check the queue immediately before asking PM2 to remove a worker.
+    // The worker also drains any claim that races with the PM2 shutdown signal.
+    const latest = await readStats();
+    if (latest.readyCount || latest.processingCount) {
+      lastBusy = clock();
+      return;
+    }
+    if (isStopping()) return;
+    const victim = workers.healthy.at(-1);
+    return change(["delete", String(victim.pm_id)], current - 1, workers, isStopping);
+  }
+
+  return function tick(isStopping = () => false) {
+    if (!inFlight) inFlight = evaluate(isStopping).finally(() => { inFlight = null; });
+    return inFlight;
+  };
+}
+
+if (require.main === module) {
+  const config = settings();
+  const pm2 = createPm2Control();
+  // Use the driver already installed for Mongoose without loading application
+  // models, encryption middleware, or running index checks from the autoscaler.
+  const { MongoClient } = createRequire(require.resolve("mongoose"))("mongodb");
+  let mongo, messages;
+  const tick = createAutoscaler({ config, pm2, readStats: () => getQueueStats(messages) });
+  void runWorker({
+    name: "autoscaler", pollMs: config.intervalMs, errorDelayMs: config.intervalMs,
+    start() {
+      mongo = new MongoClient(env.mongoUri, { maxPoolSize: 2, minPoolSize: 0, maxIdleTimeMS: 30000, serverSelectionTimeoutMS: 10000 });
+      messages = mongo.db().collection("messages");
+      log("autoscale.started", { worker: config.name, min: config.minWorkers, max: config.maxWorkers, transport: pm2.transport });
+    },
+    async poll(isStopping) { await tick(isStopping); },
+    resources: { mongo: () => mongo?.close() }
+  });
+}
+
+module.exports = { createAutoscaler, workerSnapshot, settings, getQueueStats };

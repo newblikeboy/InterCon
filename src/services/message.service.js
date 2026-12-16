@@ -18,6 +18,7 @@ const { fetchWithPolicy } = require("../utils/httpClient");
 
 const wabaSendHealthCache = new Map();
 const WABA_SEND_HEALTH_TTL_MS = 30 * 1000;
+let nextHealthCacheSweep = 0;
 let lastStaleRecoveryAt = 0;
 const MESSAGE_REPORT_STATUSES = new Set(["queued", "scheduled", "processing", "accepted", "sent", "delivered", "read", "failed", "uncertain", "cancelled"]);
 
@@ -427,19 +428,26 @@ async function previewBulkTemplateMessages(tenantId, body = {}) {
 async function assertWabaCanSendTemplates(tenant, accessToken) {
   if (!tenant?.meta?.wabaId || !accessToken) return;
 
+  const now = Date.now();
+  if (now >= nextHealthCacheSweep) {
+    nextHealthCacheSweep = now + WABA_SEND_HEALTH_TTL_MS;
+    for (const [key, entry] of wabaSendHealthCache) {
+      if (entry.expiresAt <= now) wabaSendHealthCache.delete(key);
+    }
+  }
   const cacheKey = String(tenant.meta.wabaId);
   const cached = wabaSendHealthCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) {
+  if (cached && cached.expiresAt > now) {
     return cached.promise;
   }
 
   const promise = fetchWabaCanSendTemplates(tenant, accessToken).catch((error) => {
-    wabaSendHealthCache.delete(cacheKey);
+    if (wabaSendHealthCache.get(cacheKey)?.promise === promise) wabaSendHealthCache.delete(cacheKey);
     throw error;
   });
 
   wabaSendHealthCache.set(cacheKey, {
-    expiresAt: Date.now() + WABA_SEND_HEALTH_TTL_MS,
+    expiresAt: now + WABA_SEND_HEALTH_TTL_MS,
     promise
   });
 
@@ -884,20 +892,18 @@ async function getSendSlotDelayMs(message) {
   return Math.max(phoneDelay, pairDelay);
 }
 
+function updateOwnedMessage(message, fields) {
+  return Message.updateOne(
+    { _id: message._id, status: "processing", lockedBy: message.lockedBy },
+    { $set: fields, ...(fields.status && { $unset: { dispatchStartedAt: "" } }) }
+  ).then(result => result.matchedCount === 1);
+}
+
 async function rescheduleMessage(message, delayMs, error = "") {
   const nextAttemptAt = new Date(Date.now() + Math.max(delayMs, 1000));
-  await Message.updateOne(
-    { _id: message._id },
-    {
-      $set: {
-        status: "scheduled",
-        nextAttemptAt,
-        lockedAt: null,
-        lockedBy: "",
-        ...(error ? { error } : {})
-      }
-    }
-  );
+  if (!await updateOwnedMessage(message, {
+    status: "scheduled", nextAttemptAt, lockedAt: null, lockedBy: "", ...(error ? { error } : {})
+  })) return null;
 
   return {
     action: "scheduled",
@@ -907,18 +913,9 @@ async function rescheduleMessage(message, delayMs, error = "") {
 }
 
 async function failMessage(message, error, metaError = {}) {
-  await Message.updateOne(
-    { _id: message._id },
-    {
-      $set: {
-        status: "failed",
-        error,
-        metaErrorCode: metaError.code ? String(metaError.code) : "",
-        lockedAt: null,
-        lockedBy: ""
-      }
-    }
-  );
+  if (!await updateOwnedMessage(message, {
+    status: "failed", error, metaErrorCode: metaError.code ? String(metaError.code) : "", lockedAt: null, lockedBy: ""
+  })) return null;
 
   return {
     action: "failed",
@@ -929,17 +926,7 @@ async function failMessage(message, error, metaError = {}) {
 }
 
 async function markMessageUncertain(message, error) {
-  await Message.updateOne(
-    { _id: message._id },
-    {
-      $set: {
-        status: "uncertain",
-        error,
-        lockedAt: null,
-        lockedBy: ""
-      }
-    }
-  );
+  if (!await updateOwnedMessage(message, { status: "uncertain", error, lockedAt: null, lockedBy: "" })) return null;
   return {
     action: "uncertain",
     messageId: message._id,
@@ -950,20 +937,10 @@ async function markMessageUncertain(message, error) {
 
 async function acceptMessage(message, metaResponse = {}, trialReservationToken) {
   const metaMessageId = metaResponse.messages?.[0]?.id || "";
-  await Message.updateOne(
-    { _id: message._id },
-    {
-      $set: {
-        status: "accepted",
-        metaMessageId,
-        acceptedAt: new Date(),
-        ...(trialReservationToken ? { trialReservationToken } : {}),
-        lockedAt: null,
-        lockedBy: "",
-        error: ""
-      }
-    }
-  );
+  if (!await updateOwnedMessage(message, {
+    status: "accepted", metaMessageId, acceptedAt: new Date(),
+    ...(trialReservationToken ? { trialReservationToken } : {}), lockedAt: null, lockedBy: "", error: ""
+  })) return null;
   try {
     await RecipientUsage.findOneAndUpdate(
       { tenantId: message.tenantId, phoneNumberId: message.phoneNumberId, recipient: message.to },
@@ -984,17 +961,22 @@ async function acceptMessage(message, metaResponse = {}, trialReservationToken) 
   };
 }
 
-async function claimNextQueuedMessage(workerId) {
+async function claimNextQueuedMessage(workerId, isStopping) {
   const now = new Date();
   const staleLockCutoff = new Date(Date.now() - env.messageQueueLockMs);
+  const staleClaim = { status: "processing", lockedAt: { $lt: staleLockCutoff } };
+  // Legacy claims without a dispatch field retain their conservative recovery.
+  const attempted = [
+    { dispatchStartedAt: { $type: "date" } },
+    { dispatchStartedAt: { $exists: false }, lastAttemptAt: { $exists: true } }
+  ];
 
   if (Date.now() - lastStaleRecoveryAt > 10000) {
     lastStaleRecoveryAt = Date.now();
     await Message.updateMany(
       {
-        status: "processing",
-        lockedAt: { $lt: staleLockCutoff },
-        lastAttemptAt: { $exists: true }
+        ...staleClaim,
+        $or: attempted
       },
       {
         $set: {
@@ -1002,11 +984,13 @@ async function claimNextQueuedMessage(workerId) {
           error: "Worker stopped after starting provider delivery. Automatic retry was suppressed to prevent a duplicate message.",
           lockedAt: null,
           lockedBy: ""
-        }
+        },
+        $unset: { dispatchStartedAt: "" }
       }
     );
   }
 
+  if (isStopping()) return null;
   return Message.findOneAndUpdate(
     {
       $or: [
@@ -1015,17 +999,17 @@ async function claimNextQueuedMessage(workerId) {
           nextAttemptAt: { $lte: now }
         },
         {
-          status: "processing",
-          lockedAt: { $lt: staleLockCutoff },
-          lastAttemptAt: { $exists: false }
+          ...staleClaim,
+          $nor: attempted
         }
       ]
     },
     {
       $set: {
         status: "processing",
-        lockedAt: now,
-        lockedBy: workerId
+        lockedAt: new Date(),
+        lockedBy: `${workerId.slice(0, 80)}:${crypto.randomUUID()}`,
+        dispatchStartedAt: null
       }
     },
     {
@@ -1114,17 +1098,13 @@ async function processQueuedMessage(message) {
   await assertWabaCanSendTemplates(tenant, accessToken);
 
   const attempts = Number(message.attempts || 0) + 1;
-  await Message.updateOne(
-    { _id: message._id },
-    {
-      $set: {
-        attempts,
-        lastAttemptAt: new Date(),
-        wabaId: tenant.meta.wabaId,
-        phoneNumberId: tenant.meta.phoneNumberId
-      }
-    }
-  );
+  const dispatchStartedAt = new Date();
+  // Fence the provider request before it can consume quota or send a message.
+  // A different worker may have reclaimed a slow preflight.
+  if (!await updateOwnedMessage(message, {
+    attempts, lastAttemptAt: dispatchStartedAt, dispatchStartedAt, lockedAt: dispatchStartedAt,
+    wabaId: tenant.meta.wabaId, phoneNumberId: tenant.meta.phoneNumberId
+  })) return null;
 
   let response, metaResponse, trialReservationToken;
   try {
@@ -1178,8 +1158,9 @@ async function processQueuedMessage(message) {
   return acceptMessage(message, metaResponse, trialReservationToken);
 }
 
-async function processNextQueuedMessage(workerId) {
-  const message = await claimNextQueuedMessage(workerId);
+async function processNextQueuedMessage(workerId, isStopping = () => false) {
+  if (isStopping()) return null;
+  const message = await claimNextQueuedMessage(workerId, isStopping);
   if (!message) return null;
 
   try {
@@ -1193,15 +1174,7 @@ async function processNextQueuedMessage(workerId) {
     }
     const attempts = Number(message.attempts || 0) + 1;
     const errorDetails = error.details || {};
-    await Message.updateOne(
-      { _id: message._id },
-      {
-        $set: {
-          attempts,
-          lastAttemptAt: new Date()
-        }
-      }
-    );
+    if (!await updateOwnedMessage(message, { attempts, lastAttemptAt: new Date() })) return null;
 
     if (isRetryableMetaError(error.statusCode || 500, errorDetails) && attempts < Number(message.maxAttempts || env.messageQueueMaxRetries)) {
       return rescheduleMessage(message, getRetryDelayMs(attempts), error.message);

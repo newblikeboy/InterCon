@@ -76,6 +76,81 @@ test("queued delivery checks current suppression before any provider call", asyn
   assert.equal(provider.mock.callCount(), 0);
   assert.match((await Message.findById(message._id)).error, /opted in/);
 });
+
+test("shutdown during MongoDB queue recovery prevents the next claim", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 20000 });
+  const tenant = await workspace();
+  const queued = await Message.create({ tenantId: tenant._id, to: "919999999999", templateName: "next" });
+  let stopping = false;
+  let started, finish;
+  const entered = new Promise(resolve => { started = resolve; });
+  const original = Message.updateMany.bind(Message);
+  t.mock.method(Message, "updateMany", async (...args) => {
+    started();
+    await new Promise(resolve => { finish = resolve; });
+    return original(...args);
+  });
+  const worker = messages.processNextQueuedMessage("stopping-worker", () => stopping);
+  await entered;
+  stopping = true;
+  finish();
+  assert.equal(await worker, null);
+  assert.equal((await Message.findById(queued._id)).status, "queued");
+});
+
+test("an expired claim before dispatch can retry while a dispatch in progress stays uncertain", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 50000 });
+  const tenant = await workspace();
+  const phoneNumberId = String(tenant._id);
+  await Tenant.updateOne({ _id: tenant._id }, { $set: { "meta.phoneNumberId": phoneNumberId, "meta.wabaId": phoneNumberId } });
+  const contact = await Contact.create({ tenantId: tenant._id, name: "Customer", phone: "919999999999", optIn: { status: true } });
+  await Template.create({ tenantId: tenant._id, name: "drain_order", category: "utility", language: "en", status: "approved", body: "Ready" });
+  const previous = new Date(Date.now() - 200000);
+  const draft = { tenantId: tenant._id, to: contact.phone, phoneNumberId, templateName: "drain_order", language: "en",
+    status: "processing", lockedAt: previous, lockedBy: "old-worker", lastAttemptAt: previous };
+  const retry = await Message.create({ ...draft, dispatchStartedAt: null });
+  const uncertain = await Message.create({ ...draft, dispatchStartedAt: previous });
+  let sends = 0;
+  t.mock.method(global, "fetch", async (_url, options) => response(options.method === "POST"
+    ? { messages: [{ id: "drain-recovered-" + ++sends }] } : {}));
+  assert.equal((await messages.processNextQueuedMessage("replacement-worker")).action, "accepted");
+  assert.equal(await messages.processNextQueuedMessage("replacement-worker"), null);
+  assert.equal((await Message.findById(retry._id)).status, "accepted");
+  assert.equal((await Message.findById(uncertain._id)).status, "uncertain");
+  assert.equal(sends, 1);
+});
+
+test("a worker that loses its claim during preflight cannot send or overwrite the new claim", async t => {
+  const env = require("../src/config/env");
+  const oldRate = env.whatsappDefaultMps;
+  env.whatsappDefaultMps = 1000;
+  t.after(() => { env.whatsappDefaultMps = oldRate; });
+  const tenant = await workspace();
+  const phoneNumberId = String(tenant._id);
+  await Tenant.updateOne({ _id: tenant._id }, { $set: { "meta.phoneNumberId": phoneNumberId, "meta.wabaId": phoneNumberId } });
+  const contact = await Contact.create({ tenantId: tenant._id, name: "Customer", phone: "919999999999", optIn: { status: true } });
+  await Template.create({ tenantId: tenant._id, name: "fenced_order", category: "utility", language: "en", status: "approved", body: "Ready" });
+  const message = await Message.create({ tenantId: tenant._id, to: contact.phone, phoneNumberId, templateName: "fenced_order", language: "en" });
+  let entered, release;
+  const ready = new Promise(resolve => { entered = resolve; });
+  let sends = 0;
+  t.mock.method(global, "fetch", async (_url, options) => {
+    if (options.method === "POST") return response({ messages: [{ id: "fenced-" + ++sends }] });
+    entered();
+    await new Promise(resolve => { release = resolve; });
+    return response({});
+  });
+  const oldWorker = messages.processNextQueuedMessage("old-worker");
+  await Promise.race([ready, oldWorker.then(() => assert.fail("Expected the old worker to reach the provider preflight"))]);
+  await Message.updateOne({ _id: message._id }, { $set: { lockedBy: "replacement-worker", lockedAt: new Date(0) } });
+  release();
+  assert.equal(await oldWorker, null);
+  assert.equal(sends, 0);
+  assert.equal((await Message.findById(message._id)).lockedBy, "replacement-worker");
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal((await messages.processNextQueuedMessage("replacement-worker")).action, "accepted");
+  assert.equal(sends, 1);
+});
 test("opening multiple checkouts preserves access and an older paid order still activates once", async t => {
   const tenant = await workspace();
   let sequence = 0;

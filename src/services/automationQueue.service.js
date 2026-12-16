@@ -26,7 +26,8 @@ async function enqueueInbound({ tenantId, conversationId, inboundMessageId, text
 async function finish(job, status, action, error = "") {
   await Execution.updateOne({ _id: job._id }, { $set: { status, action, error: String(error).slice(0, 1000), completedAt: new Date() } });
 }
-async function processConversation(tenantId, conversationId) {
+async function processConversation(tenantId, conversationId, isStopping = () => false) {
+  if (isStopping()) return { action: "queued" };
   const token = crypto.randomUUID();
   const ownership = { _id: conversationId, tenantId, "automationLock.token": token };
   const acquired = await Conversation.findOneAndUpdate({ _id: conversationId, tenantId, $or: [
@@ -41,9 +42,9 @@ async function processConversation(tenantId, conversationId) {
   heartbeat.unref();
   let result = { action: "idle" };
   try {
-    for (let count = 0; count < 20 && !lost; count++) {
+    for (let count = 0; count < 20 && !lost && !isStopping(); count++) {
       const job = await Execution.findOne({ tenantId, conversationId, status: { $in: PENDING } }).sort({ sequence: 1 });
-      if (!job) break;
+      if (!job || isStopping()) break;
       // A delayed first turn blocks later turns in this conversation, never other customers.
       if (job.nextAttemptAt > new Date()) break;
       let conversation = await Conversation.findOne(ownership).lean();
@@ -155,7 +156,8 @@ async function processConversation(tenantId, conversationId) {
     await publishInboxUpdated(tenantId, { action: "automation_updated", conversationId: String(conversationId) });
   }
 }
-async function processNextAutomationJob() {
+async function processNextAutomationJob(isStopping = () => false) {
+  if (isStopping()) return null;
   const candidates = await Execution.aggregate([
     { $match: { status: { $in: PENDING } } },
     { $sort: { sequence: 1 } },
@@ -166,16 +168,17 @@ async function processNextAutomationJob() {
   ]);
   const visited = new Set();
   for (const job of candidates) {
+    if (isStopping()) return null;
     const key = String(job.conversationId);
     if (visited.has(key)) continue; visited.add(key);
     if (!await Conversation.exists({ _id: job.conversationId, tenantId: job.tenantId })) { await finish(job, "completed", "conversation_deleted"); continue; }
-    const result = await processConversation(job.tenantId, job.conversationId);
+    const result = await processConversation(job.tenantId, job.conversationId, isStopping);
     if (!["queued", "idle"].includes(result.action)) return result;
   }
   return null;
 }
-async function runAutomationForInboundMessage(args) {
+async function runAutomationForInboundMessage(args, isStopping) {
   await enqueueInbound(args);
-  return processConversation(args.tenantId, args.conversationId);
+  return processConversation(args.tenantId, args.conversationId, isStopping);
 }
 module.exports = { enqueueInbound, processConversation, processNextAutomationJob, runAutomationForInboundMessage };

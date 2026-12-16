@@ -3,6 +3,9 @@
 The message worker autoscaler keeps a minimum number of PM2 message workers
 running and scales up when the outbound WhatsApp queue grows.
 
+For the existing 1 GB production droplet and the graceful-shutdown release, use
+the [worker reliability rollout](WORKER_RELIABILITY_ROLLOUT.md).
+
 ## Defaults
 
 ```env

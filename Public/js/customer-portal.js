@@ -4919,6 +4919,10 @@ const inboxSearchInput = document.querySelector("[data-inbox-search]");
 const inboxRefreshButton = document.querySelector("[data-inbox-refresh]");
 const inboxChatEmpty = document.querySelector("[data-inbox-chat-empty]");
 const inboxChatActive = document.querySelector("[data-inbox-chat-active]");
+const inboxAutomation = document.querySelector("[data-inbox-automation]");
+const inboxAutomationStatus = document.querySelector("[data-inbox-automation-status]");
+const inboxAutomationDetail = document.querySelector("[data-inbox-automation-detail]");
+const inboxAutomationButton = document.querySelector("[data-inbox-automation-control]");
 const inboxMessagesEl = document.querySelector("[data-inbox-messages]");
 const inboxActiveName = document.querySelector("[data-inbox-active-name]");
 const inboxActivePhone = document.querySelector("[data-inbox-active-phone]");
@@ -5258,18 +5262,31 @@ function renderInboxMessages(messages) {
   inboxMessagesEl.scrollTop = inboxMessagesEl.scrollHeight;
 }
 
-function applyInboxWindowState(conversation) {
-  const control = document.querySelector("[data-inbox-automation-control]");
-  const status = document.querySelector("[data-inbox-automation-status]");
-  const held = conversation?.automation?.status === "handoff";
-  if (control) {
-    control.disabled = !conversation?.id;
-    control.dataset.action = held ? "release" : "takeover";
-    control.textContent = held ? "Release to chatbot" : "Take over";
+function renderInboxAutomation(conversation) {
+  if (!inboxAutomation) return;
+  const automation = conversation?.automation;
+  const held = automation?.status === "handoff";
+  const waiting = automation?.status === "active";
+  const route = automation?.routeTo;
+  const title = held ? "Human handoff" : waiting ? "Chatbot active" : conversation ? "Chatbot ready" : "Chatbot status";
+  let detail = waiting ? "Waiting for a reply" : "";
+  if (held) {
+    detail = route && route !== "human_agent"
+      ? `Chatbot paused · ${route.charAt(0).toUpperCase()}${route.slice(1).replace(/_/g, " ")}`
+      : "Chatbot paused";
   }
-  if (status) status.textContent = held
-    ? `Human handoff${conversation?.automation?.routeTo ? " · " + conversation.automation.routeTo.replace(/_/g, " ") : ""} — chatbot paused`
-    : conversation?.automation?.status === "active" ? "Chatbot waiting for a reply" : "Chatbot ready";
+
+  inboxAutomation.dataset.state = held ? "handoff" : "chatbot";
+  if (inboxAutomationStatus.textContent !== title) inboxAutomationStatus.textContent = title;
+  if (inboxAutomationDetail.textContent !== detail) inboxAutomationDetail.textContent = detail;
+  inboxAutomationDetail.hidden = !detail;
+  inboxAutomationButton.disabled = !conversation?.id;
+  inboxAutomationButton.dataset.action = held ? "release" : "takeover";
+  inboxAutomationButton.textContent = held ? "Release to chatbot" : "Take over";
+}
+
+function applyInboxWindowState(conversation) {
+  renderInboxAutomation(conversation);
   if (inboxState.windowTimer) {
     clearTimeout(inboxState.windowTimer);
     inboxState.windowTimer = null;
@@ -5313,8 +5330,7 @@ function applyInboxWindowState(conversation) {
 }
 
 function setInboxConversationLoading() {
-  const control = document.querySelector("[data-inbox-automation-control]");
-  if (control) control.disabled = true;
+  renderInboxAutomation();
   inboxState.activeWindowOpen = false;
 
   if (inboxMessagesEl) {
@@ -6753,7 +6769,7 @@ chatbotZoomInButton?.addEventListener("click", () => {
 });
 if (chatbotCanvas) resetChatbotBuilder({ restoreSelection: true });
 
-document.querySelector("[data-inbox-automation-control]")?.addEventListener("click", async event => {
+inboxAutomationButton?.addEventListener("click", async event => {
   const button = event.currentTarget, conversationId = inboxState.activeId;
   if (!conversationId) return;
   const action = button.dataset.action;

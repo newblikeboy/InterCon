@@ -75,16 +75,33 @@ async function run() {
   await page.locator("[data-chatbot-test-run]").click();
   await page.waitForFunction(() => document.querySelector("[data-chatbot-test-results]").textContent.includes("loop"));
   await page.locator("[data-chatbot-open-conversation]").click();
-  await page.waitForFunction(() => document.querySelector("[data-inbox-automation-control]").textContent === "Release to chatbot");
-  await page.locator("[data-inbox-automation-control]").click();
-  await page.waitForFunction(() => document.querySelector("[data-inbox-automation-control]").textContent === "Take over");
-  await page.locator("[data-inbox-automation-control]").click();
-  await page.waitForFunction(() => document.querySelector("[data-inbox-automation-control]").textContent === "Release to chatbot");
-  assert.deepEqual(actions, ["release", "takeover"]);
-  for (const width of [390, 320]) {
-    await page.setViewportSize({ width, height: 900 });
-    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), "Inbox control overflows at " + width);
+  const banner = page.locator("[data-inbox-automation]");
+  const status = banner.getByRole("status");
+  const release = banner.getByRole("button", { name: "Release to chatbot" });
+  const takeover = banner.getByRole("button", { name: "Take over" });
+  await release.waitFor();
+  assert.match(await status.innerText(), /Human handoff\s+Chatbot paused · Sales/);
+
+  for (const width of [1440, 412, 320]) {
+    await page.setViewportSize({ width, height: width === 412 ? 968 : 900 });
+    await release.click();
+    await takeover.waitFor();
+    assert.equal(await status.innerText(), "Chatbot ready");
+    await takeover.click();
+    await release.waitFor();
+    assert.match(await status.innerText(), /Human handoff\s+Chatbot paused/);
+    const layout = await banner.evaluate(element => {
+      const bounds = element.getBoundingClientRect();
+      const button = element.querySelector("button").getBoundingClientRect();
+      const history = document.querySelector(".inbox-history").getBoundingClientRect();
+      return { banner: bounds.height, button: button.height, history: history.height,
+        fits: button.right <= bounds.right && document.documentElement.scrollWidth <= innerWidth + 1 };
+    });
+    assert.ok(layout.fits, "Inbox control overflows at " + width);
+    assert.ok(layout.button >= 44, "Action needs a touch target at " + width);
+    assert.ok(layout.banner <= 84 && layout.history > layout.banner, "Banner crowds the message history at " + width);
   }
+  assert.deepEqual(actions, ["release", "takeover", "release", "takeover", "release", "takeover"]);
   assert.deepEqual(errors, []);
   console.log("Chatbot browser checks passed: simulator, chain connections, invalid graph errors, escaped diagnostics, conversation navigation, takeover/release, desktop and mobile layouts.");
 }

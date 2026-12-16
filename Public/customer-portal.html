@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>InterCon Customer Portal</title>
   <meta name="description" content="InterCon customer portal for connecting WhatsApp Business, managing contacts, creating templates, sending messages, and checking billing readiness.">
-  <link rel="stylesheet" href="style/customer-portal.css?v=20261216-temporary-media">
+  <link rel="stylesheet" href="style/customer-portal.css?v=20261216-inbox-handoff">
 </head>
 <body class="portal-body console-body">
   <div class="portal-shell console-shell">
@@ -775,12 +775,17 @@ Hi
                 <span class="inbox-chat-live" data-inbox-chat-live hidden>New message</span>
               </header>
 
-              <div class="inbox-automation-control">
-                <span data-inbox-automation-status>Chatbot ready</span>
-                <button type="button" class="btn-link" data-inbox-automation-control disabled>Take over</button>
+              <div class="inbox-automation-control" data-inbox-automation>
+                <div class="inbox-automation-status" role="status">
+                  <strong data-inbox-automation-status>Chatbot status</strong>
+                  <small data-inbox-automation-detail hidden></small>
+                </div>
+                <button type="button" class="inbox-automation-action" data-inbox-automation-control disabled>Take over</button>
               </div>
-              <div class="inbox-history"><button type="button" class="btn-link" data-inbox-older hidden>Load older messages</button>
-                  <div class="inbox-messages" data-inbox-messages></div></div>
+              <div class="inbox-history">
+                <button type="button" class="btn-link" data-inbox-older hidden>Load older messages</button>
+                <div class="inbox-messages" data-inbox-messages></div>
+              </div>
 
               <div class="inbox-window-note" data-inbox-window-note hidden></div>
 
@@ -1609,7 +1614,7 @@ file: (PDF, JPG/PNG or MP4/3GP)</code></pre>
 
   <script src="vendor/xlsx.full.min.js?v=20260906"></script>
   <script src="js/portal-api.js?v=20261216"></script>
-  <script src="js/customer-portal.js?v=20261216-temporary-media"></script>
+  <script src="js/customer-portal.js?v=20261216-inbox-handoff"></script>
   <script src="js/recipient-delivery.js?v=20261216-temporary-media"></script>
   <script src="/js/dialog-accessibility.js?v=20260906" defer></script>
 </body>

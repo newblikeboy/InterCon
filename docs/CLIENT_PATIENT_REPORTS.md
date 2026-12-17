@@ -11,10 +11,11 @@ for the report, verifies the recipient's number and authority, and obtains the
 necessary permission. Keep the underlying notice and permission evidence in the
 lab's own process; an InterCon declaration does not obtain patient consent.
 
-Ensure the intended patient or authorised guardian has an active contact record
-in the workspace with the required messaging permission. Use service-only
-permission when it reflects the person's choice; report-delivery permission
-must not be treated as marketing permission.
+For automatic reports from the desktop, InterCon can record missing permission
+for an active contact from the lab's confirmation and evidence reference. This
+permission covers patient reports only. Contacts with a withdrawal, opt-out,
+block or erasure still require the applicable verification process. The lab
+retains the underlying permission evidence.
 
 ## Upload and send from the portal
 

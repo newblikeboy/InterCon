@@ -227,8 +227,13 @@ async function resolveTemplateSendContext(tenantId, body = {}, options = {}) {
   };
 }
 
+function assertTemplatePermission(contact, template, mediaPurpose) {
+  if (template.category === "marketing" && contact.optIn?.scope === "service_only") throw new HttpError(400, "Service-only permission does not allow marketing messages");
+  if (contact.reportOnlyOptIn && mediaPurpose !== "patient_report") throw new HttpError(403, "This recipient's permission covers patient reports only");
+}
+
 function buildQueuedMessage(context, tenantId, contact, extra = {}) {
-  if (context.template.category === "marketing" && contact.optIn?.scope === "service_only") throw new HttpError(400, "Service-only permission does not allow marketing messages");
+  assertTemplatePermission(contact, context.template, context.mediaAsset?.purpose);
   if (context.mediaAsset) require("./media.service").assertReportRecipient(context.mediaAsset, contact, context.template);
   return {
     tenantId,
@@ -289,7 +294,7 @@ async function resolveBulkRecipients(tenantId, body = {}) {
   const selectedContacts = await Contact.find({
     tenantId,
     $or: recipientClauses
-  }).select("_id name phone status optIn tags").lean();
+  }).select("_id name phone status optIn reportOnlyOptIn tags").lean();
   const eligibleContacts = selectedContacts.filter(
     (contact) => contact.status === "active" && contact.optIn?.status
   );
@@ -595,14 +600,14 @@ function summarizeMessages(messages = []) {
   });
 }
 
-async function resolveContact(tenantId, body) {
+async function resolveContact(tenantId, body, { reportOnlyOptIn = false } = {}) {
   const contactId = body.contactId || body.contact_id;
   if (contactId) {
     if (!mongoose.Types.ObjectId.isValid(contactId)) {
       throw new HttpError(400, "Contact ID is invalid");
     }
 
-    const contact = await Contact.findOne({ _id: contactId, tenantId }).select("phone name email city tags status optIn").lean();
+    const contact = await Contact.findOne({ _id: contactId, tenantId }).select("phone name email city tags status optIn reportOnlyOptIn").lean();
     if (!contact) {
       throw new HttpError(404, "Contact not found");
     }
@@ -640,10 +645,11 @@ async function resolveContact(tenantId, body) {
         city: body.city || "",
         source: body.source || "api",
         tags: normalizeSingleTag(body.tags, "api"),
+        ...(reportOnlyOptIn ? { reportOnlyOptIn: true, createdAt: capturedAt, updatedAt: capturedAt } : {}),
         optIn: {
           status: true,
           proof: body.optInProof || body.opt_in_proof || body.proof || "Client API declaration: permission obtained; evidence retained by the client",
-          purpose: body.consentPurpose || "WhatsApp business messages requested by the client",
+          purpose: reportOnlyOptIn ? "WhatsApp patient report delivery" : body.consentPurpose || "WhatsApp business messages requested by the client",
           noticeVersion: body.consentNoticeVersion || "",
           scope: consentScope,
           capturedAt
@@ -651,7 +657,7 @@ async function resolveContact(tenantId, body) {
         status: "active"
       }
     },
-    { returnDocument: "after", upsert: true, setDefaultsOnInsert: true }
+    { returnDocument: "after", upsert: true, setDefaultsOnInsert: true, timestamps: !reportOnlyOptIn }
   ).lean();
 }
 
@@ -1028,7 +1034,7 @@ async function processQueuedMessage(message) {
       language: message.language,
       status: "approved"
     }).select("name language category status body parameterCount headerType mediaMode").lean(),
-    Contact.findOne({ tenantId: message.tenantId, phone: message.to }).select("_id phone status optIn").lean()
+    Contact.findOne({ tenantId: message.tenantId, phone: message.to }).select("_id phone status optIn reportOnlyOptIn").lean()
   ]);
 
   if (!tenant) {
@@ -1055,16 +1061,17 @@ async function processQueuedMessage(message) {
     return failMessage(message, `Template "${message.templateName}" is not approved for language ${message.language}.`);
   }
 
-  if (template.category === "marketing" && contact.optIn?.scope === "service_only") return failMessage(message, "Service-only permission does not allow marketing messages");
-
   if (template.headerType && template.headerType !== "none" && !message.mediaId) {
     return failMessage(message, `Template "${message.templateName}" requires a ${template.headerType}, but this queued message has no media.`);
   }
 
-  if (message.mediaId) {
-    const asset = await MediaAsset.findOne({ tenantId: message.tenantId, mediaId: message.mediaId }).select("+recipientHash").lean();
-    if (!asset) return failMessage(message, "The attached media was removed before delivery");
-    try {
+  const asset = message.mediaId
+    ? await MediaAsset.findOne({ tenantId: message.tenantId, mediaId: message.mediaId }).select("+recipientHash").lean()
+    : null;
+  if (message.mediaId && !asset) return failMessage(message, "The attached media was removed before delivery");
+  try {
+    assertTemplatePermission(contact, template, asset?.purpose);
+    if (asset) {
       require("./media.service").assertTemplateMediaMode(asset, template);
       require("./media.service").assertReportRecipient(asset, contact, template);
       if (require("./media.service").isRecipientMedia(asset)) {
@@ -1079,8 +1086,8 @@ async function processQueuedMessage(message) {
         message.metaMediaId = undefined;
         message.mediaUrl = require("./media.service").downloadUrl(asset);
       }
-    } catch (error) { return failMessage(message, error.message); }
-  }
+    }
+  } catch (error) { return failMessage(message, error.message); }
   const capacity = await hasDailyUniqueCapacity(message);
   if (!capacity.allowed) {
     return rescheduleMessage(
@@ -1189,7 +1196,7 @@ async function processNextQueuedMessage(workerId, isStopping = () => false) {
 }
 
 module.exports = {
-  resolveContact, resolveTemplateSendContext, assertSendMediaCompatible, hasResolvedTemplateVariables,
+  resolveContact, resolveTemplateSendContext, assertSendMediaCompatible, assertTemplatePermission, hasResolvedTemplateVariables,
   buildMetaMessagePayload,
   getMessage,
   listBulkRecipients,

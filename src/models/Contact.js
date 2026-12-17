@@ -66,6 +66,8 @@ const contactSchema = new mongoose.Schema(
       purpose: { type: String, maxlength: 240 },
       noticeVersion: { type: String, maxlength: 80 }
     },
+    reportOnlyOptIn: Boolean,
+    optInWithdrawnAt: Date,
     suppression: {
       type: new mongoose.Schema({
         kind: { type: String, enum: ["manual", "customer_block", "delivery_failure", "opt_out"], required: true },

@@ -491,6 +491,94 @@ test("automatic report sends reject missing mappings, metadata, permissions and 
   assert.deepEqual(validate([{ literal: "Report ready" }], 1), [{ literal: "Report ready" }]);
 });
 
+test("automatic report confirmation records missing opt-in for reports only", async t => {
+  const upload = mockUpload(t);
+  await Contact.updateOne({ _id: contact._id }, { $set: {
+    tags: ["existing"], optIn: { status: false, proof: "" }
+  } });
+  await Template.updateOne({ tenantId: tenant._id, name: "file_document" }, { $set: { reportBindings: ["reportId"] } });
+
+  await send("document").expect(403);
+  await report({ permissionConfirmed: "false" }, "report-no-confirmation").expect(400);
+  await Tenant.updateOne({ _id: tenant._id }, { $unset: { processingTerms: 1 } });
+  await report({}, "report-no-terms").expect(409);
+  assert.equal((await Contact.findById(contact._id)).optIn.status, false);
+  assert.equal(upload.mock.callCount(), 0);
+  await Tenant.updateOne({ _id: tenant._id }, { $set: { processingTerms: tenant.processingTerms } });
+
+  const queued = await report().expect(202);
+  const recorded = await Contact.findById(contact._id).lean();
+  assert.equal(recorded.name, contact.name);
+  assert.deepEqual(recorded.tags, ["existing"]);
+  assert.equal(recorded.optIn.status, true);
+  assert.equal(recorded.optIn.scope, "service_only");
+  assert.equal(recorded.optIn.proof, "SYNTHETIC-PERMISSION");
+  assert.ok(recorded.optIn.capturedAt instanceof Date);
+  assert.equal(recorded.reportOnlyOptIn, true);
+  const raw = await Contact.collection.findOne({ _id: contact._id });
+  assert.notEqual(raw.optIn.proof, recorded.optIn.proof);
+  assert.equal((await report().expect(202)).body.messageId, queued.body.messageId);
+  const audit = await require("../src/models/SecurityAudit").find({
+    tenantId: tenant._id, action: "contact.opt_in.patient_report", resourceId: String(contact._id)
+  }).lean();
+  assert.equal(audit.length, 1);
+  assert.ok(audit[0].apiKeyId);
+  await send("document", {}, "general-after-report").expect(403);
+  assert.equal(await Message.countDocuments(), 1);
+  assert.equal(upload.mock.callCount(), 1);
+
+  const update = require("../src/services/contact.service").updateContact;
+  const businessOptIn = { name: contact.name, phone, optIn: true, consentScope: "business_messages" };
+  await assert.rejects(update(tenant._id, String(contact._id), {
+    ...businessOptIn, optInProof: recorded.optIn.proof
+  }, owner._id), /separate permission evidence/);
+  const separatelyConsented = await update(tenant._id, String(contact._id), {
+    ...businessOptIn, optInProof: "Separate synthetic business permission"
+  }, owner._id);
+  assert.equal(separatelyConsented.reportOnlyOptIn, undefined);
+});
+
+test("the message worker enforces report-only permission before dispatch", async t => {
+  mockUpload(t);
+  const queued = await send("document").expect(202);
+  await Contact.updateOne({ _id: contact._id }, { $set: { reportOnlyOptIn: true, "optIn.scope": "service_only" } });
+  const provider = t.mock.method(global, "fetch", async () => { throw new Error("Unexpected provider call"); });
+  await messages.processNextQueuedMessage("report-permission-test");
+  const message = await Message.findById(queued.body.messageId).lean();
+  assert.equal(message.status, "failed");
+  assert.match(message.error, /covers patient reports only/);
+  assert.equal(provider.mock.callCount(), 0);
+});
+
+test("automatic report confirmation preserves withdrawals, blocks and erasure", async t => {
+  const upload = mockUpload(t);
+  const contacts = require("../src/services/contact.service");
+  await Template.updateOne({ tenantId: tenant._id, name: "file_document" }, { $set: { reportBindings: ["reportId"] } });
+
+  // The contact editor may remove opt-in while leaving the contact active.
+  const withdrawn = await contacts.updateContact(tenant._id, String(contact._id),
+    { name: contact.name, phone, status: "active", optIn: false }, owner._id);
+  assert.ok(withdrawn.optInWithdrawnAt instanceof Date);
+  await report({}, "report-opt-in-withdrawn").expect(403);
+
+  for (const status of ["blocked", "opted_out"]) {
+    await contacts.suppressContact(tenant._id, { phone, status, reason: "Synthetic suppression" }, owner._id);
+    await report({}, `report-${status}`).expect(403);
+    const suppressed = await Contact.findById(contact._id);
+    assert.equal(suppressed.status, status);
+    assert.equal(suppressed.optIn.status, false);
+  }
+
+  await Contact.deleteOne({ _id: contact._id });
+  await require("../src/models/SuppressionEntry").create({
+    tenantId: tenant._id, recipientHash: require("../src/services/privacy.service").suppressionHash(tenant._id, phone), reason: "erasure"
+  });
+  await report({}, "report-erased-contact").expect(403);
+  assert.equal(await Contact.countDocuments({ tenantId: tenant._id }), 0);
+  assert.equal(await Message.countDocuments(), 0);
+  assert.equal(upload.mock.callCount(), 0);
+});
+
 for (const type of Object.keys(fixtures)) test(`${type} is privately uploaded, bound to one number and delivered with template text`, async t => {
   mockUpload(t);
   const response = await send(type).expect(202);

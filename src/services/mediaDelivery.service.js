@@ -6,6 +6,7 @@ const Message = require("../models/Message");
 const Audit = require("../models/SecurityAudit");
 const media = require("./media.service");
 const messages = require("./message.service");
+const { recordMissingReportOptIn } = require("./contact.service");
 const { lookup } = require("../utils/privateData");
 const HttpError = require("../utils/httpError");
 const yes = value => [true, "true", "on"].includes(value);
@@ -96,10 +97,14 @@ async function sendMedia(tenantId, file, body, key, actor = {}, reportOptions = 
     messages.assertSendMediaCompatible(libraryAsset || detected && { ...detected, bytes: file.size }, context.template.headerType);
     if (payload.purpose === "patient_report" && (detected.mediaType !== "document" || context.template.category !== "utility")) throw new HttpError(400, "Patient reports require a PDF and an approved utility template");
     if (payload.purpose === "patient_report" && !payload.consentReference) throw new HttpError(400, "Provide the client's permission reference for this report");
-    const contact = await messages.resolveContact(tenantId, { phone: payload.to, name: payload.name, optIn: true,
-      consentScope: payload.consentScope, optInProof: payload.consentReference || "Client delivery declaration: necessary permission obtained; evidence retained by client" });
-    if (contact.status !== "active" || !contact.optIn?.status) throw new HttpError(403, "The recipient must be active and have the necessary recorded messaging permission");
-    if (context.template.category === "marketing" && contact.optIn.scope === "service_only") throw new HttpError(400, "Service-only permission does not allow marketing messages");
+    const automaticReport = Boolean(reportOptions.reportMetadataHash);
+    if (automaticReport) await media.requirePatientReportTerms(tenantId);
+    let contact = await messages.resolveContact(tenantId, { phone: payload.to, name: payload.name, optIn: true,
+      consentScope: payload.consentScope, optInProof: payload.consentReference || "Client delivery declaration: necessary permission obtained; evidence retained by client" },
+      { reportOnlyOptIn: automaticReport });
+    if (automaticReport && !contact.optIn?.status) contact = await recordMissingReportOptIn(tenantId, contact, payload.consentReference, actor);
+    if (contact?.status !== "active" || !contact.optIn?.status) throw new HttpError(403, "The recipient must be active and have the necessary recorded messaging permission");
+    messages.assertTemplatePermission(contact, context.template, payload.purpose);
     if (!messages.hasResolvedTemplateVariables(context.variables, contact)) throw new HttpError(400, "Required template variables are missing");
     const saved = await Receipt.updateOne({ _id: receipt._id, leaseToken: token, status: "processing" }, { $set: { contactId: contact._id } });
     if (!saved.matchedCount) throw new HttpError(409, "This delivery is being recovered; retry the same request");

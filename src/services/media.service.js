@@ -27,6 +27,12 @@ function downloadUrl(asset) {
 
 function isRecipientMedia(asset) { return ["unique", "recipient"].includes(asset?.deliveryScope) || asset?.purpose === "patient_report" || Boolean(asset?.recipientContactId); }
 function recipientHash(tenantId, phone) { return require("../utils/privateData").lookup(String(phone), `MediaAsset.recipient:${tenantId}`); }
+
+async function requirePatientReportTerms(tenantId) {
+  if (!await require("../models/Tenant").exists({ _id: tenantId, "processingTerms.version": "2026-10-29" })) {
+    throw new HttpError(409, "The workspace owner must accept the Data Processing Terms in the Privacy Center before uploading patient reports");
+  }
+}
 function assertTemplateMediaMode(asset, template) {
   if (!asset || !template?.mediaMode) return;
   if (template.mediaMode === "common" && isRecipientMedia(asset)) throw new HttpError(400, "This Common Media template requires a reusable common file");
@@ -186,7 +192,7 @@ async function createMedia(tenantId, file, body = {}, actorId, apiKeyId) {
   const deliveryScope = body.recipientContactId ? "recipient" : purpose === "patient_report" && requestedScope === "shared" ? "recipient" : requestedScope;
   let recipient;
   if (purpose === "patient_report") {
-    if (!await require("../models/Tenant").exists({ _id: tenantId, "processingTerms.version": "2026-10-29" })) throw new HttpError(409, "The workspace owner must accept the Data Processing Terms in the Privacy Center before uploading patient reports");
+    await requirePatientReportTerms(tenantId);
     if (mediaType !== "document") throw new HttpError(400, "Patient reports must be PDF documents");
   }
   if (deliveryScope === "recipient") {
@@ -336,7 +342,7 @@ async function deleteMedia(tenantId, mediaId) {
 
 module.exports = {
   isRecipientMedia, recipientHash, detectMediaType, assertTemplateMediaMode,
-  downloadUrl, fetchMediaContent, assertReportRecipient, streamMedia,
+  downloadUrl, fetchMediaContent, assertReportRecipient, requirePatientReportTerms, streamMedia,
   listMedia,
   createMedia,
   deleteMedia

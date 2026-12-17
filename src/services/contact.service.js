@@ -146,6 +146,10 @@ async function updateContact(tenantId, contactId, body = {}, actorId) {
   if (current.status !== "active" && contact.phone !== current.phone) throw new HttpError(400, "Restore this contact with fresh consent before changing its blacklisted or opted-out number.");
   const explicitProof = String(body.optInProof || body.opt_in_proof || body.proof || "").trim();
   if (current.status !== "active" && status === "active" && (!contact.optIn.status || !explicitProof)) throw new HttpError(400, "To restore this contact, confirm fresh consent and enter its evidence.");
+  const broadensReportPermission = current.reportOnlyOptIn && contact.optIn.status && contact.optIn.scope === "business_messages";
+  if (broadensReportPermission && (!explicitProof || explicitProof === current.optIn?.proof)) {
+    throw new HttpError(400, "Record separate permission evidence before enabling business messages for this contact");
+  }
   const existing = await Contact.findOne({
     tenantId,
     phone: contact.phone,
@@ -160,9 +164,11 @@ async function updateContact(tenantId, contactId, body = {}, actorId) {
   try {
     await session.withTransaction(async () => {
       const update = { $set: { ...contact, status } };
+      if (current.optIn?.status && !contact.optIn.status) update.$set.optInWithdrawnAt = new Date();
+      if (broadensReportPermission) update.$unset = { reportOnlyOptIn: 1 };
       if (current.status !== status) {
         if (status === "active") {
-          update.$unset = { suppression: 1 };
+          (update.$unset ||= {}).suppression = 1;
           update.$set.suppressionClearedAt = new Date();
         } else {
           update.$set.suppression = {
@@ -172,7 +178,7 @@ async function updateContact(tenantId, contactId, body = {}, actorId) {
           };
         }
       }
-      updated = await Contact.findOneAndUpdate({ _id: contactId, tenantId, status: current.status }, update,
+      updated = await Contact.findOneAndUpdate({ _id: contactId, tenantId, status: current.status, updatedAt: current.updatedAt ?? null }, update,
         { returnDocument: "after", runValidators: true, session });
       if (!updated) throw new HttpError(409, "This contact changed while you were editing. Reload it and try again.");
       if (current.status !== status) await require("../models/ContactStatusEvent").create([{
@@ -183,6 +189,37 @@ async function updateContact(tenantId, contactId, body = {}, actorId) {
   } finally { await session.endSession(); }
 
   return updated;
+}
+
+async function recordMissingReportOptIn(tenantId, contact, reference, actor) {
+  if (contact.status !== "active" || contact.optIn?.status || contact.optInWithdrawnAt ||
+      contact.reportOnlyOptIn || contact.suppression) return contact;
+
+  // The inbound placeholder is a record of an enquiry, never of an opt-in or withdrawal.
+  const inboundOnly = contact.source === "whatsapp_inbound" &&
+    contact.optIn?.proof === "Inbound enquiry only; no business-initiated opt-in recorded";
+  if (!inboundOnly && (contact.optIn?.proof || contact.optIn?.capturedAt)) return contact;
+
+  const recipientHash = require("./privacy.service").suppressionHash(tenantId, contact.phone);
+  return mongoose.connection.transaction(async session => {
+    if (await require("../models/SuppressionEntry").exists({ tenantId, recipientHash }).session(session)) {
+      throw new HttpError(403, "This recipient was erased. Fresh verified permission must be recorded before messaging resumes");
+    }
+    const recorded = await Contact.findOneAndUpdate({
+      _id: contact._id, tenantId, phone: contact.phone, status: "active", updatedAt: contact.updatedAt ?? null,
+      "optIn.status": { $ne: true }, optInWithdrawnAt: null, reportOnlyOptIn: { $ne: true }, suppression: null
+    }, { $set: { reportOnlyOptIn: true, optIn: {
+      status: true, scope: "service_only", purpose: "WhatsApp patient report delivery",
+      proof: reference, capturedAt: new Date(), recordedBy: actor.userId
+    } } }, { returnDocument: "after", runValidators: true, session }).lean();
+    if (!recorded) return Contact.findOne({ _id: contact._id, tenantId, phone: contact.phone }).session(session).lean();
+
+    await require("../models/SecurityAudit").create([{
+      tenantId, actorId: actor.userId, apiKeyId: actor.apiKeyId,
+      action: "contact.opt_in.patient_report", resourceId: String(recorded._id)
+    }], { session });
+    return recorded;
+  });
 }
 
 async function importContacts(tenantId, contacts = [], actorId) {
@@ -459,6 +496,7 @@ module.exports = {
   listContacts,
   createContact,
   updateContact,
+  recordMissingReportOptIn,
   importContacts,
   listOptOuts,
   createSegment,
